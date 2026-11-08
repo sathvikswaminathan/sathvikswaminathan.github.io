@@ -85,6 +85,21 @@ Computing each output of `C` requires `K` multiplies and `K` adds, resulting in 
 
 To compute each output, the algorithm walks along the `k` axis of both `A` and `B`, loading `K` values of `A` and `K` values of `B`. Computing the next output requires loading the next set of `A` and `B` values. Therefore, for `K` FMAs, the algorithm loads `2K` FP32 values, resulting in an AI of `0.5` FMAs per load.
 
+```c
+__global__ void sgemm_naive_inner_product(int M, int N, int K,
+                                          float* A, float* B, float* C)
+{
+    int col = blockIdx.x * blockDim.x + threadIdx.x;
+    int row = blockIdx.y * blockDim.y + threadIdx.y;
+
+    float acc = 0.0f;
+    for (int k = 0; k < K; k++)
+        acc += A[row * K + k] * B[k * N + col];
+
+    C[row * N + col] = acc;
+}
+```
+
 ### Outer Product
 
 $$
@@ -749,25 +764,7 @@ These addresses are `512` floats apart, a multiple of `32`, so they fall in the 
 
 ![The store side of the transpose. The 32 threads of a warp cover 16 rows m of the A slice, two threads per row, one holding the half of the row at kg equals 0 and the other the half at kg equals 4. On the first of the four transposed STS.32 instructions they write As at 0 and m and As at 4 and m, addresses m and 512 plus m. The two are 512 floats apart, a multiple of 32, so both land in bank m: the warp's 32 stores crowd into banks 0 through 15, two to a bank, leaving banks 16 through 31 untouched and serializing every transposed store into 2 wavefronts](./a-transpose-store-conflict.png)
 
-
-## Scheduling CTAs Across the GPU
-
-> **TODO:** Short intro. Everything so far optimized what happens *inside* a CTA. The last two questions are about the grid as a whole: which CTAs run at the same time (L2 reuse), and how evenly the CTAs fill the SMs (wave quantization).
-
-### CTA Rasterization
-
-> **TODO:** Draft available in `gemm-remaining-sections-draft.md`. Points to cover:
-> - CTAs in the same output row share `A` panels; CTAs in the same column share `B` panels. Reuse through L2 only happens if they run at the same time.
-> - Residency: 80 CTAs at a time on the T4 (40 SMs × 2), 264 on the H100, so 1024 CTAs is ~13 and ~4 waves.
-> - Row-major launch order vs grouped (`GROUP_M`): distinct tiles per `k` tile drop from 35 to 18 on the T4, and 41 to 33 on the H100. Include the two ASCII diagrams and the remapping snippet.
-> - Why the T4 benefits more: few resident CTAs, a small 4 MB L2, and DRAM bandwidth already near the edge.
-> - Measure: sweep `GROUP_M = 1, 2, 4, 8, 16` with `profile.py l2 raster`; plot L2 hit rate and DRAM bytes read.
-> - Caveat: the numbers assume CTAs in a wave run in lockstep, which they don't.
-> - Be honest about the expected gain. The minimum L2 hit rate a kernel needs is `1 − (tile FLOPs per byte) / (ridge FLOPs per byte)`. For the FP32 `128×128` tile that's `1 − 32/25 < 0` on the T4 (and `1 − 32/20` on the H100): L2 reuse is *not required*, only margin. But the margin is thin on the T4 (254 GB/sec, ~80% of peak DRAM bandwidth at full FP32 speed), so check `dram__throughput` for `dbuf`/`padding` first. If it's well below ~70% of peak, predict a small gain from rasterization; if it's near ~75% or more, predict a measurable one. Then confirm with the `GROUP_M` sweep either way.
-> - Other reasons it can still help on the T4: L2 hits are faster than DRAM (about 188 vs 296 cycles, per Jia et al.), which is easier for double buffering to hide; and smaller tiles (e.g. `64×64`, 16 FLOPs per byte) *do* need it, at least `1 − 16/25 ≈ 36%` hits.
-> - Contrast with tensor cores in one paragraph: a `128×128` FP16 tile delivers 64 FLOPs per byte against ridges of about 203 (T4) and 295 (H100), so it needs at least 68% and 78% L2 hits. Rasterization goes from optional to essential, which sets up the tensor-core post. (The H100 worked example PDF has the full derivation.)
-
-### Wave Quantization
+## Wave Quantization
 
 > **TODO:** Explain how CTAs are scheduled in waves of (SMs × CTAs per SM): 80 on the T4, 264 on the H100. If the CTA count isn't a multiple of that, the last wave is partly empty.
 > - 4096³ with `128×128` tiles: 1024 CTAs is 12.8 waves on the T4 (~98% efficient) and 3.88 waves on the H100 (~97%). Hardly matters.
@@ -776,7 +773,7 @@ These addresses are `512` floats apart, a multiple of `32`, so they fall in the 
 > - Measure: run the harness at a few sizes (e.g. 512, 1024, 1536, 2048, 4096) and compare TFLOPs/sec against the predicted efficiency.
 > - Tie back to the "Small problems" bullet in One Big CTA or Two Small Ones?, and lead into split-K as the fix.
 
-#### Split-K
+### Split-K
 
 > **TODO:** Explain split-K: divide the `k` dimension into `S` slices, give each slice its own CTA (so `S×` more CTAs), and sum the partial `C` tiles at the end.
 > - Two ways to reduce: `atomicAdd` into `C` (simple, but nondeterministic summation order), or write partials to a workspace and run a small reduction kernel.
@@ -785,11 +782,11 @@ These addresses are `512` floats apart, a multiple of `32`, so they fall in the 
 > - Measure: compare `S = 1, 2, 4, 8` on the H100-sized problem, or on the T4 with an even smaller `M×N` and a large `K`.
 > - Mention stream-K (used by CUTLASS) as the more general version, and leave it for the Hopper post.
 
-### Shared Memory Layout
+## Shared Memory Layout
 
 > **TODO:** One-paragraph intro. Recall the 2-way conflict on the transposed stores into `As` (128-float rows, two lanes per row writing to the same bank) and introduce the two fixes: padding and swizzling.
 
-#### Padding
+### Padding
 
 > **TODO:** Draft available. Points to cover:
 > - `As[2][BK][BM + PAD]`. Why `PAD = 1` fixes the conflict but breaks `LDS.128` alignment (rows of 516 bytes).
@@ -797,7 +794,7 @@ These addresses are `512` floats apart, a multiple of `32`, so they fall in the 
 > - The bank table (stride 128 vs 132) and the cost: 256 bytes per CTA, negligible even on the T4.
 > - Measure: STS wavefronts per instruction should drop from ~2 to 1 (`profile.py smem dbuf padding`).
 
-#### Swizzling
+### Swizzling
 
 > **TODO:** Draft available. Points to cover:
 > - XOR the column index with bits of the row index: physical column `m ^ ((k >> 2) << 4)`, i.e. rows 4–7 shift by 16 floats (16 banks).
