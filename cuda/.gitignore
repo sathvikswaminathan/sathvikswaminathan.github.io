@@ -1,0 +1,15 @@
+# build artifacts
+gemm
+naive
+bin/
+*.cubin
+*.o
+
+# profiler output
+reports/
+*.sass
+*.ncu-rep
+*.nsys-rep
+*.sqlite
+*.ncu.csv
+*.ncu.err

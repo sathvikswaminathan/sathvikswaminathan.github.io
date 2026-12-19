@@ -869,3 +869,59 @@ These addresses are `512` floats apart, a multiple of `32`, so they fall in the 
 > - The CPU-engineer perspective: same answer (`8×8`, `128×128`) on two very different GPUs, but different margins.
 > - What you got wrong along the way, in one or two sentences.
 > - Lead-in to the next post: tensor cores on the T4.
+
+## CUDA Kernels
+
+### Naive Kernel
+
+The naive kernel below computes each element of `C` as the inner product of a row of `A` and a column of `B`.
+
+```c
+__global__ void kernel(int M, int N, int K, const float* A, const float* B,
+                       float* C) {
+  int col = blockIdx.x * blockDim.x + threadIdx.x;
+  int row = blockIdx.y * blockDim.y + threadIdx.y;
+
+  if (col < N && row < M) {
+    float sum = 0.0f;
+    for (int i = 0; i < K; i++) sum += A[row * K + i] * B[i * N + col];
+    C[row * N + col] = sum;
+  }
+}
+```
+
+The block size is fixed at 256 threads. The block's shape decides which element of `C` each thread computes. That in turn decides which parts of `A` and `B` a warp loads from global memory, and how efficiently it uses each sector it loads.
+
+For `B`, a warp must load at least 8 consecutive FP32 values (one 32-byte sector) to reach 100% sector efficiency. So `blockDim.x` must be at least 8, and `blockDim.y` is then 256 / `blockDim.x`.
+
+A warp consists of 32 consecutive linear thread IDs, computed as:
+
+`int tid = threadIdx.y * blockDim.x + threadIdx.x;`
+
+If `blockDim.x` is 32, every thread in a warp has the same `threadIdx.y`. The whole warp then reads the same element of `A`, and a single load is broadcast to all 32 threads. If `blockDim.x` is less than 32, a warp spans several rows of `A`, which sit 16 KB apart and so land in different cache lines. The L1 has to look each one up separately, and as the profiling below shows, it is that extra work inside the L1 — not extra DRAM traffic — that lowers throughput.
+
+Below is the performance for each block shape (`blockDim.x` × `blockDim.y`), averaged over 20 iterations of a 4096 × 4096 × 4096 SGEMM. Colab does not lock GPU clocks, so I also report the median SM clock sampled during each run:
+
+| Block shape | Time (ms) | TFLOP/s | Median SM clock |
+|---|---|---|---|
+| 8 × 32  | 400.92 | 0.34 | 1350 MHz |
+| 16 × 16 | 318.58 | 0.43 | 1110 MHz |
+| 32 × 8  | 286.98 | 0.48 | 975 MHz  |
+
+The trend holds even though the clocks work against it: the 32 × 8 block is the fastest despite running at the lowest SM clock, about 28% below the 8 × 32 run. 
+
+> The T4 is a passively cooled 70 W card, and GPU Boost keeps adjusting the SM clock to stay within its power and thermal limits. Colab doesn't allow locking clocks, so the clock changes from run to run.
+
+#### Why: profiling with Nsight Compute
+
+The L1 serves a request one 128-byte cache line at a time, and each line costs one **wavefront** through its data pipe. Rows of `A` are 16 KB apart, so every extra row a warp spans adds a line:
+
+| Shape | Lines for `A` + `B` | Wavefronts per request | L1 throughput |
+|---|---|---|---|
+| 32 × 8  | 1 + 1 = 2 | 1.00 | 77.0% |
+| 16 × 16 | 2 + 1 = 3 | 1.50 | 91.4% |
+| 8 × 32  | 4 + 1 = 5 | 2.50 | 98.7% |
+
+Wavefronts per request is `l1tex__data_pipe_lsu_wavefronts.sum` / `l1tex__t_requests_pipe_lsu_mem_global_op_ld.sum`, and L1 throughput is `l1tex__throughput.avg.pct_of_peak_sustained_elapsed`.
+
+As the L1 saturates, warps stall waiting for room to issue their next load (`lg_throttle`: 70% → 76% → 86%). With `blockDim.x = 32`, a warp's `A` load is a single broadcast address, which costs one wavefront.
