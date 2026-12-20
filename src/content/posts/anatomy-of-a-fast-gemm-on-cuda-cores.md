@@ -872,7 +872,7 @@ These addresses are `512` floats apart, a multiple of `32`, so they fall in the 
 
 ## CUDA Kernels
 
-### Naive Kernel
+### Inner Product
 
 The naive kernel below computes each element of `C` as the inner product of a row of `A` and a column of `B`.
 
@@ -902,13 +902,13 @@ If `blockDim.x` is 32, every thread in a warp has the same `threadIdx.y`. The wh
 
 Below is the performance for each block shape (`blockDim.x` × `blockDim.y`), averaged over 20 iterations of a 4096 × 4096 × 4096 SGEMM. Colab does not lock GPU clocks, so I also report the median SM clock sampled during each run:
 
-| Block shape | Time (ms) | TFLOP/s | Median SM clock |
-|---|---|---|---|
-| 8 × 32  | 400.92 | 0.34 | 1350 MHz |
-| 16 × 16 | 318.58 | 0.43 | 1110 MHz |
-| 32 × 8  | 286.98 | 0.48 | 975 MHz  |
+| Block shape | Time (ms) | TFLOP/s | Median SM clock | TFLOP/s per GHz |
+|---|---|---|---|---|
+| 8 × 32  | 400.92 | 0.34 | 1350 MHz | 0.25 |
+| 16 × 16 | 318.58 | 0.43 | 1110 MHz | 0.39 |
+| 32 × 8  | 286.98 | 0.48 | 975 MHz  | 0.49 |
 
-The trend holds even though the clocks work against it: the 32 × 8 block is the fastest despite running at the lowest SM clock, about 28% below the 8 × 32 run. 
+The trend holds even though the clocks work against it: the 32 × 8 block is the fastest despite running at the lowest SM clock, about 28% below the 8 × 32 run. The last column divides each row's throughput by the clock that produced it, which is the comparison the raw TFLOP/s understates — per unit of clock, 32 × 8 does almost twice the work of 8 × 32. 
 
 > The T4 is a passively cooled 70 W card, and GPU Boost keeps adjusting the SM clock to stay within its power and thermal limits. Colab doesn't allow locking clocks, so the clock changes from run to run.
 
@@ -924,4 +924,81 @@ The L1 serves a request one 128-byte cache line at a time, and each line costs o
 
 Wavefronts per request is `l1tex__data_pipe_lsu_wavefronts.sum` / `l1tex__t_requests_pipe_lsu_mem_global_op_ld.sum`, and L1 throughput is `l1tex__throughput.avg.pct_of_peak_sustained_elapsed`.
 
-As the L1 saturates, warps stall waiting for room to issue their next load (`lg_throttle`: 70% → 76% → 86%). With `blockDim.x = 32`, a warp's `A` load is a single broadcast address, which costs one wavefront.
+As the L1 saturates, warps stall waiting for room to issue their next load (`lg_throttle`: 70% → 76% → 86%). With `blockDim.x = 32`, a warp's `A` load is a single broadcast address, which costs one wavefront. 
+
+### Register & Block Tiling
+
+Here each CTA is responsible for one 128 × 128 output block of `C`, launched with 256 threads:
+
+```c
+dim3 block(256);
+dim3 grid(ceil_div(N, BN), ceil_div(M, BM));
+``` 
+
+First, each CTA advances its `A`, `B` and `C` pointers to the start of the data it owns:
+
+```c
+  A += blockIdx.y * BM * K;
+  B += blockIdx.x * BN;
+  C += blockIdx.y * BM * N + blockIdx.x * BN;
+```
+
+Then every thread stages one `float4` of `A` and one `float4` of `B` into shared memory — a single vectorized load each, which is exactly enough to cover the 128 × 8 `A` tile and the 8 × 128 `B` tile across 256 threads:
+
+```c
+    const int a_row = tid / 2;          // 0..127
+    const int a_col = (tid % 2) * 4;    // float4 start: 0 or 4 (covers 0..7)
+    const int b_row = tid / 32;         // 0..7
+    const int b_col = (tid % 32) * 4;   // float4 start: 0..124 (covers 0..127)
+
+    for (int k0 = 0; k0 < K; k0 += BK) {
+    // Load the 128x8 A tile and the 8x128 B tile, one float4 per thread each
+    *reinterpret_cast<float4*>(&As[a_row][a_col]) =
+        *reinterpret_cast<const float4*>(&A[a_row * K + k0 + a_col]);
+
+    *reinterpret_cast<float4*>(&Bs[b_row][b_col]) =
+        *reinterpret_cast<const float4*>(&B[(k0 + b_row) * N + b_col]);
+
+    __syncthreads();
+```
+With the tiles in shared memory, each thread pulls its slices of `A` and `B` into registers and accumulates the outer product:
+
+```c
+    for (int k = 0; k < BK; k++) {
+      // A's slice is a column of As, so it comes in as TM scalar loads
+      for (int m = 0; m < TM; m++) a[m] = As[ty * TM + m][k];
+
+      // B's slice is contiguous along n, so it vectorises
+      *reinterpret_cast<float4*>(&b[0]) = *reinterpret_cast<float4*>(&Bs[k][tx * TN]);
+      *reinterpret_cast<float4*>(&b[4]) = *reinterpret_cast<float4*>(&Bs[k][tx * TN + 4]);
+
+      // Rank-1 update of the 8x8 register tile
+      for (int m = 0; m < TM; m++)
+        for (int n = 0; n < TN; n++) acc[m][n] += a[m] * b[n];
+    }
+
+    __syncthreads();
+}
+```
+
+Once the `k` loop is done, the accumulators go back out to `C` in global memory, four floats at a time:
+
+```c
+  // Write the 8x8 register tile back to C
+  for (int m = 0; m < TM; m++) {
+    int row = ty * TM + m;
+    for (int n = 0; n < TN; n += 4) {
+      float4 out = make_float4(acc[m][n], acc[m][n + 1], acc[m][n + 2], acc[m][n + 3]);
+      *reinterpret_cast<float4*>(&C[row * N + tx * TN + n]) = out;
+    }
+  }
+```
+Below is the performance of the tiled kernel on the same 4096 × 4096 × 4096 SGEMM, again with the median SM clock sampled during the timed loop:
+
+| Kernel | Time (ms) | TFLOP/s | Median SM clock | TFLOP/s per GHz |
+|---|---|---|---|---|
+| `reg_block_nounroll` | 30.68 | 4.48 | 1350 MHz | 3.32 |
+
+That is a 9.4 × speedup over the best inner-product block shape — and 6.7 × once the clocks are divided out, since this run happened to catch full boost while the 32 × 8 inner-product run was down at 975 MHz.
+
+> Clocks are not locked on Colab: the card peaked at 49 °C and 69.66 W, and the SM clock swung between 300 MHz and 1560 MHz across the run. Any row clocked below another loses throughput to the clock, not only to the kernel.

@@ -18,10 +18,16 @@
 #     ./colab.sh list               the kernel ladder
 #     ./colab.sh clocks             current / max / supported SM clocks
 #
-#   Every timed command above samples the SM clock while it runs and prints a
-#   [clock] summary under the results. Colab does not permit locking clocks, so
-#   a T4 boosts and then sags under a sustained GEMM -- the GFLOP/s are only
-#   meaningful next to the clock that produced them.
+#   Clocks are reported at two scales, because Colab does not permit locking
+#   them and a T4 boosts and then sags under a sustained GEMM:
+#     - the harness prints an SM MHz column per row, sampled inside that row's
+#       own timed loop -- cuBLAS included, since that is the row every other
+#       row is divided by;
+#     - the [clock] block under the results is the whole-process median, which
+#       also covers the host-side verification gaps between rows.
+#   The GFLOP/s are only meaningful next to the clock that produced them, so
+#   the harness also prints a TF/GHz column -- TFLOP/s over that row's own SM
+#   MHz -- which is the one to compare across rows that clocked differently.
 #
 #   NSIGHT
 #     ./colab.sh nsight-install     install ncu/nsys on the runtime if missing
@@ -180,6 +186,13 @@ find_tool() {
 # whatever that varying clock delivered; the "boost" figure in its header is
 # the nominal peak, not what the chip ran at. Reporting both makes the gap
 # visible instead of silently folding it into the kernel comparison.
+#
+# This is the coarse view: one median over the entire process, which includes
+# the idle stretches where the host is copying C back and verifying it, so it
+# reads lower than any individual kernel's clock. The per-row SM MHz column
+# the harness prints is the one to compare kernels with -- it samples only
+# inside each timed loop, and the cuBLAS reference gets its own figure there
+# rather than being lumped in with everything else.
 clock_watch='
 clock_start() {
   rm -f clocks.csv

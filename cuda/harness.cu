@@ -18,11 +18,15 @@
 // profiled process contains exactly one kernel launch and `ncu` needs no
 // skipping or name filtering at all.
 #include <cublas_v2.h>
+#include <dlfcn.h>
 
 #include <algorithm>
+#include <atomic>
+#include <chrono>
 #include <cmath>
 #include <cstring>
 #include <string>
+#include <thread>
 
 #include "harness.cuh"
 
@@ -120,15 +124,136 @@ static bool verify(const std::vector<float>& got, const std::vector<float>& ref,
 }
 
 // ---------------------------------------------------------------------------
+// SM clock sampling.
+//
+// Clocks are not locked on a Colab T4 (`nvidia-smi -lgc` is not permitted
+// there), so every row of the table was produced at whatever frequency the
+// chip happened to be running at. A single clock figure for the whole process
+// cannot express that: cuBLAS runs first, off a cold idle GPU and on boost
+// clocks, and the ladder below it runs after minutes of sustained GEMM with
+// the clocks sagged -- and cuBLAS is the row every other row is divided by.
+// Sampling the clock inside each timed region separately, the cuBLAS
+// reference included, keeps that difference visible rather than silently
+// folding it into the comparison.
+//
+// NVML is dlopen'd rather than linked. libnvidia-ml.so.1 ships with the
+// driver, not with the CUDA toolkit, so linking it would make the build
+// depend on the stub library being present. When it cannot be loaded the
+// column just prints "-".
+// ---------------------------------------------------------------------------
+namespace clockmon {
+
+using Device = void*;  // nvmlDevice_t is an opaque pointer.
+
+enum { CLOCK_SM = 1, CLOCK_ID_CURRENT = 0 };
+
+static int (*p_init)();
+static int (*p_shutdown)();
+static int (*p_by_pci)(const char*, Device*);
+static int (*p_by_index)(unsigned, Device*);
+static int (*p_clock)(Device, int, int, unsigned*);
+
+static Device device = nullptr;
+
+// Call once, before any timing. Returns false if NVML is unusable, after
+// which every sample is silently skipped.
+static bool init() {
+  void* lib = dlopen("libnvidia-ml.so.1", RTLD_LAZY);
+  if (!lib) lib = dlopen("libnvidia-ml.so", RTLD_LAZY);
+  if (!lib) return false;
+
+  auto sym = [lib](const char* n) { return dlsym(lib, n); };
+  p_init = (int (*)())sym("nvmlInit_v2");
+  if (!p_init) p_init = (int (*)())sym("nvmlInit");
+  p_shutdown = (int (*)())sym("nvmlShutdown");
+  p_by_pci = (int (*)(const char*, Device*))sym("nvmlDeviceGetHandleByPciBusId_v2");
+  p_by_index = (int (*)(unsigned, Device*))sym("nvmlDeviceGetHandleByIndex_v2");
+  p_clock = (int (*)(Device, int, int, unsigned*))sym("nvmlDeviceGetClock");
+  if (!p_init || !p_clock || (!p_by_pci && !p_by_index)) return false;
+  if (p_init() != 0) return false;
+
+  // NVML enumeration order is not CUDA's, so resolve by PCI bus id and fall
+  // back to index 0 only if that fails (which on a one-GPU runtime is the
+  // same device anyway).
+  int cuda_dev = 0;
+  char bus[64] = {0};
+  if (p_by_pci && cudaGetDevice(&cuda_dev) == cudaSuccess &&
+      cudaDeviceGetPCIBusId(bus, sizeof(bus), cuda_dev) == cudaSuccess) {
+    if (p_by_pci(bus, &device) != 0) device = nullptr;
+  }
+  if (!device && p_by_index && p_by_index(0, &device) != 0) device = nullptr;
+  if (!device) {
+    if (p_shutdown) p_shutdown();
+    return false;
+  }
+  return true;
+}
+
+struct Sample {
+  unsigned median = 0, lo = 0, hi = 0;
+  int n = 0;
+  bool ok() const { return n > 0; }
+};
+
+// Polls the current SM clock on a side thread for the duration of a timed
+// region. The polling is host-side and the region is GPU-bound, so it does
+// not perturb what it measures.
+class Sampler {
+ public:
+  void start() {
+    samples_.clear();
+    if (!device) return;
+    stop_.store(false);
+    worker_ = std::thread([this] {
+      // Sample first, test the flag second, so even a region shorter than one
+      // poll interval yields a reading.
+      do {
+        unsigned mhz = 0;
+        if (p_clock(device, CLOCK_SM, CLOCK_ID_CURRENT, &mhz) == 0 && mhz)
+          samples_.push_back(mhz);
+        std::this_thread::sleep_for(std::chrono::milliseconds(5));
+      } while (!stop_.load());
+    });
+  }
+
+  Sample stop() {
+    if (worker_.joinable()) {
+      stop_.store(true);
+      worker_.join();
+    }
+    Sample s;
+    if (samples_.empty()) return s;
+    std::sort(samples_.begin(), samples_.end());
+    s.n = int(samples_.size());
+    s.lo = samples_.front();
+    s.hi = samples_.back();
+    s.median = samples_[samples_.size() / 2];
+    return s;
+  }
+
+ private:
+  std::thread worker_;
+  std::atomic<bool> stop_{false};
+  std::vector<unsigned> samples_;  // worker-only until join()
+};
+
+}  // namespace clockmon
+
+// ---------------------------------------------------------------------------
 // Timing. Warm-up launches are excluded so the clocks have settled and the
 // instruction cache is warm.
 // ---------------------------------------------------------------------------
 struct Timing {
   float ms;
   double tflops;
+  clockmon::Sample clk;
 };
 
-static Timing time_launch(LaunchFn launch, int M, int N, int K, const float* A,
+// Templated on the callable rather than taking a LaunchFn, so the cuBLAS
+// reference -- whose launcher needs a handle, and so has to be a lambda -- is
+// timed and clock-sampled by exactly the same code as the ladder kernels.
+template <typename Launch>
+static Timing time_launch(Launch&& launch, int M, int N, int K, const float* A,
                           const float* B, float* C, int iters) {
   for (int i = 0; i < 2; i++) launch(M, N, K, A, B, C);
   CUDA_CHECK(cudaDeviceSynchronize());
@@ -136,10 +261,13 @@ static Timing time_launch(LaunchFn launch, int M, int N, int K, const float* A,
   cudaEvent_t start, stop;
   CUDA_CHECK(cudaEventCreate(&start));
   CUDA_CHECK(cudaEventCreate(&stop));
+  clockmon::Sampler clk;
   CUDA_CHECK(cudaEventRecord(start));
+  clk.start();
   for (int i = 0; i < iters; i++) launch(M, N, K, A, B, C);
   CUDA_CHECK(cudaEventRecord(stop));
   CUDA_CHECK(cudaEventSynchronize(stop));
+  clockmon::Sample s = clk.stop();
 
   float ms;
   CUDA_CHECK(cudaEventElapsedTime(&ms, start, stop));
@@ -148,7 +276,28 @@ static Timing time_launch(LaunchFn launch, int M, int N, int K, const float* A,
   CUDA_CHECK(cudaGetLastError());
 
   ms /= iters;
-  return {ms, 2.0 * M * N * K / (ms * 1e-3) / 1e12};
+  return {ms, 2.0 * M * N * K / (ms * 1e-3) / 1e12, s};
+}
+
+// "1395" / "1395*" when the clock moved by more than 5% inside the region
+// (so the median is standing in for a range), "-" when NVML is unavailable.
+static const char* clock_str(const clockmon::Sample& s) {
+  static char buf[16];
+  if (!s.ok()) return "-";
+  bool spread = s.hi - s.lo > s.median / 20;
+  snprintf(buf, sizeof(buf), "%u%s", s.median, spread ? "*" : "");
+  return buf;
+}
+
+// Throughput divided by the clock that produced it: the clock-independent
+// twin of the TFLOP/s column. Since the clocks cannot be locked on Colab,
+// this is the column to read when comparing two rows that ran at different
+// frequencies. "-" when NVML gave us no clock to divide by.
+static const char* per_ghz_str(double tflops, const clockmon::Sample& s) {
+  static char buf[16];
+  if (!s.ok() || !s.median) return "-";
+  snprintf(buf, sizeof(buf), "%.2f", tflops / (s.median / 1000.0));
+  return buf;
 }
 
 // ---------------------------------------------------------------------------
@@ -242,6 +391,10 @@ int main(int argc, char** argv) {
          prop.minor, prop.multiProcessorCount, clockKHz / 1e6);
   printf("Problem: %d x %d x %d, %d timed iterations\n\n", M, N, K, iters);
 
+  // Per-row SM clock. The boost figure above is the nominal peak; the SM MHz
+  // column is what each row actually ran at.
+  bool have_clocks = clockmon::init();
+
   // Small integers keep the FP32 reference exact enough to compare against.
   std::vector<float> hA(size_t(M) * K), hB(size_t(K) * N);
   srand(0);
@@ -268,26 +421,20 @@ int main(int argc, char** argv) {
   CUDA_CHECK(cudaMemcpy(ref.data(), dRef, ref.size() * sizeof(float),
                         cudaMemcpyDeviceToHost));
 
-  // cuBLAS is timed here rather than through time_launch, because its launcher
-  // needs the handle.
-  for (int i = 0; i < 2; i++) cublas_sgemm(handle, M, N, K, dA, dB, dC);
-  CUDA_CHECK(cudaDeviceSynchronize());
-  cudaEvent_t s, e;
-  CUDA_CHECK(cudaEventCreate(&s));
-  CUDA_CHECK(cudaEventCreate(&e));
-  CUDA_CHECK(cudaEventRecord(s));
-  for (int i = 0; i < iters; i++) cublas_sgemm(handle, M, N, K, dA, dB, dC);
-  CUDA_CHECK(cudaEventRecord(e));
-  CUDA_CHECK(cudaEventSynchronize(e));
-  float cublasMs;
-  CUDA_CHECK(cudaEventElapsedTime(&cublasMs, s, e));
-  cublasMs /= iters;
-  double cublasTflops = 2.0 * M * N * K / (cublasMs * 1e-3) / 1e12;
+  // The reference goes through the same timing and clock-sampling path as
+  // every ladder kernel; the lambda is only there to bind the handle.
+  Timing cublasT = time_launch(
+      [&](int m, int n, int k, const float* a, const float* b, float* c) {
+        cublas_sgemm(handle, m, n, k, a, b, c);
+      },
+      M, N, K, dA, dB, dC, iters);
+  double cublasTflops = cublasT.tflops;
 
-  printf("%-18s %10s %12s %10s  %s\n", "kernel", "ms", "TFLOP/s", "vs cuBLAS",
-         "check");
-  printf("%-18s %10.2f %12.2f %9.0f%%  %s\n", "cuBLAS", cublasMs, cublasTflops,
-         100.0, "-");
+  printf("%-18s %10s %12s %9s %10s %8s  %s\n", "kernel", "ms", "TFLOP/s",
+         "TF/GHz", "vs cuBLAS", "SM MHz", "check");
+  printf("%-18s %10.2f %12.2f %9s %9.0f%% %8s  %s\n", "cuBLAS", cublasT.ms,
+         cublasTflops, per_ghz_str(cublasTflops, cublasT.clk), 100.0,
+         clock_str(cublasT.clk), "-");
 
   int failures = 0;
   for (const Kernel& k : ladder()) {
@@ -296,8 +443,8 @@ int main(int argc, char** argv) {
     // Each kernel declares its own CTA tile, so a size that is fine for one
     // kernel can be out of bounds for another. Skip rather than corrupt.
     if (!size_ok(k, M)) {
-      printf("%-18s %10s %12s %10s  needs a multiple of %d\n", k.name, "-", "-",
-             "-", k.align);
+      printf("%-18s %10s %12s %9s %10s %8s  needs a multiple of %d\n", k.name,
+             "-", "-", "-", "-", "-", k.align);
       continue;
     }
 
@@ -311,9 +458,29 @@ int main(int argc, char** argv) {
     if (!ok) failures++;
 
     Timing t = time_launch(k.launch, M, N, K, dA, dB, dC, iters);
-    printf("%-18s %10.2f %12.2f %9.0f%%  %s\n", k.name, t.ms, t.tflops,
-           100.0 * t.tflops / cublasTflops, ok ? "pass" : "FAIL");
+    printf("%-18s %10.2f %12.2f %9s %9.0f%% %8s  %s\n", k.name, t.ms, t.tflops,
+           per_ghz_str(t.tflops, t.clk), 100.0 * t.tflops / cublasTflops,
+           clock_str(t.clk), ok ? "pass" : "FAIL");
     fflush(stdout);
+  }
+
+  // The "vs cuBLAS" column divides by a cuBLAS run that may have happened at
+  // a different clock than the row above it, which on an unlocked GPU is the
+  // first thing to suspect when a ratio looks off.
+  if (have_clocks) {
+    printf(
+        "\nSM MHz: median sampled inside that row's timed loop (* = the clock "
+        "moved\n"
+        ">5%% within the row). cuBLAS was timed at %s MHz; rows clocked lower "
+        "lose\n"
+        "throughput to the clock, not only to the kernel.\n"
+        "TF/GHz: TFLOP/s divided by that row's own SM MHz -- compare rows on\n"
+        "this column, not on TFLOP/s, when their clocks differ.\n",
+        clock_str(cublasT.clk));
+  } else {
+    printf(
+        "\nSM MHz / TF/GHz: unavailable (NVML could not be loaded on this "
+        "host).\n");
   }
 
   CUBLAS_CHECK(cublasDestroy(handle));

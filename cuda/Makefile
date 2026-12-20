@@ -18,10 +18,13 @@ ARCH    ?= sm_75
 NVCC    ?= nvcc
 # -Xptxas -v prints registers/thread and SMEM/block, the two budgets the post
 # reasons about. -lineinfo is what lets ncu attribute stalls to source lines.
-CFLAGS  ?= -O3 -std=c++17 -arch=$(ARCH) -lineinfo -Xptxas -v
+CFLAGS  ?= -O3 -std=c++17 -arch=$(ARCH) -lineinfo -Xptxas -v -Xcompiler -pthread
 # -Xptxas is a compile-only option; nvcc warns about it on a pure link line.
-LNFLAGS ?= -O3 -std=c++17 -arch=$(ARCH)
-LDFLAGS ?= -lcublas
+LNFLAGS ?= -O3 -std=c++17 -arch=$(ARCH) -Xcompiler -pthread
+# -ldl/-lpthread for the NVML clock sampler in harness.cu: NVML itself is
+# dlopen'd (libnvidia-ml ships with the driver, not the toolkit), and the
+# sampler polls it from a side thread while each row's timed loop runs.
+LDFLAGS ?= -lcublas -ldl -lpthread
 
 KERNEL_SRC := $(sort $(wildcard kernels/*.cu))
 KERNEL_OBJ := $(KERNEL_SRC:.cu=.o)
