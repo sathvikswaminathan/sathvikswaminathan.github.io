@@ -878,7 +878,7 @@ We evaluate each kernel by adding the optimizations described above one at a tim
 
 - The T4 is a passively cooled 70 W card, and GPU Boost adjusts the SM clock to stay within its power and thermal limits. Dense kernels like cuBLAS settle at ~930 MHz, while lighter ones boost higher. To keep the comparison (`TFLOP/s`) fair, we lock all kernels at 900 MHz.
 
-- Each kernel gets 3 warm-up launches before timing, so we measure it in steady state. The score is averaged across 20 iterations. Profiled runs with NCU launch 3 warm up runs and the nsight metrics for the next run are reported.
+- Each kernel gets 3 warm-up launches before timing, so we measure it in steady state. The score is averaged across 20 iterations. Profiled runs with NCU launch 3 warm up runs and the Nsight metrics for the next run are reported.
 
 - Kernels are compiled with nvcc -O3 
 
@@ -925,17 +925,19 @@ Across the three block shapes (32×8, 16×16, 8×32), `l1tex__throughput.avg.pct
 
 To see why, we compute wavefronts per request as `l1tex__data_pipe_lsu_wavefronts.sum` / `l1tex__t_requests_pipe_lsu_mem_global_op_ld.sum`:
 
-| Shape | Lines for `A` + `B` | Wavefronts per request | L1 throughput |
-|---|---|---|---|
-| 32 × 8  | 1 + 1 = 2 | 1.00 | 77.8% |
-| 16 × 16 | 2 + 1 = 3 | 1.50 | 93.0% |
-| 8 × 32  | 4 + 1 = 5 | 2.50 | 98.8% |
+| Shape  | Wavefronts per request | L1 throughput |
+|---|---|---|
+| 32 × 8  | 1.00 | 77.8% |
+| 16 × 16 | 1.50 | 93.0% |
+| 8 × 32  | 2.50 | 98.8% |
 
 16×16 and 8×32 need more wavefronts per request because each warp's loads are spread across more 128 B cache lines. With `blockDim.x = 32`, all threads in a warp share the same row, so the `A` load is a single broadcast address and the `B` load is one contiguous 128 B line, which costs one wavefront each. With 16×16 and 8×32, a warp spans 2 and 4 rows, so its `A` load touches 2 and 4 separate lines.
 
+However, even at 32×8, FMA pipe utilization, computed as `smsp__inst_executed_pipe_fma.sum` / (`smsp__cycles_elapsed.sum` / 2), is only 20%, because `smsp__warp_issue_stalled_lg_throttle_per_warp_active.pct` remains at 70.8%. Block tiling addresses this: by reusing data loaded from global memory, it reduces the number of global loads needed per FMA.
+
 ### Register & Block Tiling
 
-Here each CTA is responsible for one 128 × 128 output block of `C`, launched with 256 threads:
+Here each CTA is responsible for one 128 × 128 output block of `C`, launched with 256 threads, with each computing the outer product of a 8x8 tile of `C`:
 
 ```c
 dim3 block(256);
