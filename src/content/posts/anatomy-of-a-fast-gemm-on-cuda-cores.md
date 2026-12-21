@@ -1002,12 +1002,28 @@ Once the `k` loop is done, the accumulators go back out to `C` in global memory,
     }
   }
 ```
-Below is the performance of the tiled kernel on the same 4096 × 4096 × 4096 SGEMM, again with the median SM clock sampled during the timed loop:
+This tiled kernel measures 3.01 TFLOP/s, a 6.7× improvement over the naive kernel.
 
-| Kernel | Time (ms) | TFLOP/s | Median SM clock | TFLOP/s per GHz |
-|---|---|---|---|---|
-| `reg_block_nounroll` | 30.68 | 4.48 | 1350 MHz | 3.32 |
+Adding `#pragma unroll` to these loops is the standard next move. Unrolling lets the compiler see several iterations at once and reorder across them, overlapping independent work and covering load latency with compute. It also costs registers, because keeping more values live at once is exactly what the reordering depends on — and registers are the budget that decides how many CTAs fit on an SM.
 
-That is a 9.4 × speedup over the best inner-product block shape — and 6.7 × once the clocks are divided out, since this run happened to catch full boost while the 32 × 8 inner-product run was down at 975 MHz.
+**Nsight Compute Analysis**
 
-> Clocks are not locked on Colab: the card peaked at 49 °C and 69.66 W, and the SM clock swung between 300 MHz and 1560 MHz across the run. Any row clocked below another loses throughput to the clock, not only to the kernel.
+| Metric | unrolled | no unroll |
+|---|---|---|
+| TFLOP/s | 2.67 | **3.01** |
+| `gpu__time_duration.sum` | 51.53 ms | 45.65 ms |
+| `launch__registers_per_thread` | 133 | 128 |
+| `launch__occupancy_limit_registers` (CTAs/SM) | 1 | 2 |
+| `sm__warps_active.avg.pct_of_peak_sustained_active` | 24.93% | 49.26% |
+| `smsp__warp_issue_stalled_short_scoreboard` | 1.76% | 5.12% |
+| `smsp__warp_issue_stalled_long_scoreboard` | 16.86% | 11.29% |
+| `smsp__warp_issue_stalled_mio_throttle` | 13.17% | 31.75% |
+| `l1tex__throughput.avg.pct_of_peak_sustained_elapsed` | 85.43% | 96.43% |
+
+With unrolling, `short_scoreboard`, the stall where a warp waits on a shared-memory load it just issued, falls from 5.12% to 1.76%, and each thread consumes 5 more registers.
+
+A 256-thread CTA at 128 registers per thread occupies 32,768 registers, exactly half of a T4's 65,536-register file, so two CTAs fit per SM. At 133 registers the CTA needs 34,048, and the second one no longer fits, lowering the occupancy. Those extra warps are the only latency-hiding mechanism this kernel has. Each k step opens with a global load, a shared store, and a `__syncthreads()`, and nothing in the CTA can run ahead of that barrier. With two CTAs resident, the SM switches to the other one and keeps issuing through the stall. With one, there is nothing to switch to and the SM idles.
+
+However, the unrolled kernel can be launched with `__launch_bounds__(256, 2)` which tells `ptxas` to run atleast 2 CTAs per SM and accordingly introduce optimizations to reduce the register usage. unrolled kernel with these bounds reports a throughput of 3.01 TFLOP/sec, the same as the no unroll version.
+
+Out of all the issue stalls, `smsp__warp_issue_stalled_mio_throttle_per_warp_active.pct` is the highest at 29.21%.

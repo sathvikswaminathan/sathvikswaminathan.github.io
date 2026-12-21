@@ -10,6 +10,39 @@
 // cheap but leaves the inner loop reading a column of As with stride BK -- 8
 // scalar LDS per k step instead of 2 vector ones. That is the cost the A
 // Transpose section measures and removes.
+//
+// LAUNCH BOUNDS. The second argument below is load-bearing and worth 12.9%.
+//
+// Left to itself, ptxas allocates 133 registers per thread for this kernel.
+// At 256 threads that is 34,048 of a T4's 65,536-register file, so one CTA
+// fits per SM: 8 warps, 24.96% occupancy. 128 registers is exactly half the
+// file and fits two. The #pragma unroll directives in the k loop are what
+// push it over the line -- 01_reg_block_tiling_nounroll.cu emits
+// near-identical SASS at 128 registers and, uncapped, beats the uncapped
+// pragma build by 12.9% on occupancy alone.
+//
+// The second argument to __launch_bounds__ is a minimum-CTAs-per-SM promise,
+// so ptxas works back from 65,536 / (256 * 2) and re-allocates under a
+// 128-register ceiling. That recovers the CTA without giving up the pragmas:
+// 128 registers, 2 CTAs, 45.63 ms against 51.55 ms uncapped.
+//
+// 133 was never a floor. acc[8][8], a[8] and b[8] are 80 registers that must
+// be live at once; with pointers, indices and load staging the real floor is
+// near 105. The rest is scheduling slack -- ptxas hoists loads early so their
+// latency is covered, and a load issued early holds its destination register
+// longer. Its objective is per-thread ILP and it cannot see that a second CTA
+// was within reach, so it spends the registers. Capping it buys them back by
+// shortening live ranges (recomputing an address, sinking a load closer to
+// its use), not by spilling: smsp__inst_executed.sum is bit-identical to the
+// uncapped build at 2,370,560,000, and a spill would add LDL/LDS pairs to the
+// inner loop. A tighter cap would not get off so lightly -- check
+// `-Xptxas -v` for "bytes spill stores" whenever this number changes.
+//
+// Against reg_block_nounroll, which reaches 128 registers on its own, this
+// kernel is 0.015% faster: it keeps unrolling's 25-million-instruction saving
+// and they are now at equal occupancy. That is the measurement that says the
+// instruction saving is worth nothing on its own, and the whole 12.9% was the
+// second CTA.
 #include "../harness.cuh"
 
 namespace reg_block_tiling {
@@ -17,7 +50,10 @@ namespace reg_block_tiling {
 constexpr int BM = 128, BN = 128, BK = 8;
 constexpr int TM = 8, TN = 8;
 
-__global__ void __launch_bounds__(256)
+// The ", 2" caps ptxas at 128 registers per thread so two CTAs stay resident.
+// Drop it and it allocates 133, one CTA fits, and the kernel loses 12.9%.
+// See LAUNCH BOUNDS above.
+__global__ void __launch_bounds__(256, 2)
 kernel(int M, int N, int K, const float* __restrict__ A,
        const float* __restrict__ B, float* __restrict__ C) {
   __shared__ float As[BM][BK];  // A tile, natural layout: As[m][k]
