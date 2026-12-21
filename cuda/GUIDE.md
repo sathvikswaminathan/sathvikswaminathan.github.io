@@ -103,15 +103,22 @@ holds one entry you can omit the kernel name (`./bin/02_regtile prof 2048`).
 
 ### `prof` mode
 
-`./gemm prof <kernel> [size]` allocates, launches that kernel **once**, and
-exits. No cuBLAS handle, no warm-up, no verification.
+`./gemm prof <kernel> [size]` allocates, runs the same `kWarmupLaunches`
+warm-ups the timed path runs, launches **once** more, and exits. No cuBLAS
+handle and no verification — the only kernel in the process is the one you
+named.
 
-This exists because of how `ncu` picks a launch. In the normal path, the cuBLAS
-reference, its two warm-ups and its `iters` timed calls all launch *before* any
-ladder kernel, so `ncu --launch-skip 2` would profile cuBLAS, and the correct
-skip count depends on `iters`. In `prof` mode the process contains exactly one
-kernel launch, so every `ncu` command in this guide needs no `--launch-skip`
-and no `--kernel-name` filter.
+The warm-ups are there so the profiled launch is in the same state as a timed
+iteration: warm instruction cache, clocks settled. That means `ncu` has to step
+over them, so every `ncu` command here passes
+`--launch-skip <kWarmupLaunches> --launch-count 1`. `colab.sh` reads the count
+out of `harness.cuh` rather than hard-coding it, so the two cannot drift.
+
+This mode exists because of how `ncu` picks a launch. In the normal path, the
+cuBLAS reference, its warm-ups and its `iters` timed calls all launch *before*
+any ladder kernel, so the correct skip count would depend on `iters` and on
+where the kernel sits in the ladder. In `prof` mode it is a fixed, known
+number, and no `--kernel-name` filter is needed either.
 
 ---
 
@@ -272,14 +279,17 @@ Running:
 ./gemm all 4096 20         # same, explicit
 ./gemm regtile 4096 20     # one kernel
 ./gemm all 1024 50         # smaller problem, for the wave-quantization section
-./gemm prof regtile 4096   # profiling mode: one launch, nothing else
+./gemm prof regtile 4096   # profiling mode: warm-ups + one profiled launch
 
 ./bin/02_regtile 4096 20   # the solo binary: same CLI, one kernel registered
 ./bin/02_regtile prof 2048 # name optional in a solo binary
 ```
 
-Every kernel is checked against cuBLAS before it is timed. Timing excludes two
-warm-up launches so the clocks have settled and the instruction cache is warm.
+Every kernel is checked against cuBLAS before it is timed. Then it runs three
+warm-up launches (`kWarmupLaunches` in `harness.cuh`), which are issued and
+synced *before* the start event is recorded, so the clocks have settled and the
+instruction cache is warm and no warm-up can land inside the timed region. The
+reported `ms` is the mean of the `iters` launches between the two events.
 
 ---
 
@@ -465,15 +475,20 @@ Useful flags around this:
 - `--clock-control none` leaves the clocks alone. The default (`base`) locks
   them to base clock for reproducibility, which is great for comparing two
   profiles and bad for computing "% of peak", because you then have to compare
-  against base clock. This project uses `none` and derives the real clock from
+  against base clock — 585 MHz on a T4, nowhere near where the benchmark ran.
+  This project uses `none` and derives the real clock from
   `gpc__cycles_elapsed.avg.per_second` — a 70 W T4 does not hold its 1.59 GHz
   boost under a dense FP32 loop, and pretending otherwise inflates every
-  percentage.
+  percentage. `none` also means an external lock survives into the profile:
+  `./colab.sh lock 900` once, and the counters and the `./gemm` wall-clock
+  numbers then come from the same frequency. `COLAB_NCU_CLOCK=base` switches
+  back to ncu's own default if you want its reproducibility instead.
 - `--cache-control all` (the default) flushes L1 and L2 before each replay, so
   every pass sees a cold cache. Use `--cache-control none` when you *want* the
   warm-cache behaviour of a steady-state loop.
-- `--launch-count 1` profiles one launch. With `prof` mode that is the only
-  launch in the process, so no `--launch-skip` is needed.
+- `--launch-count 1` profiles one launch, and `--launch-skip 3` makes it the
+  one after `prof` mode's three warm-ups rather than the cold first launch.
+  Every `./colab.sh ncu*` command passes both; a hand-rolled `ncu` should too.
 - `-k regtile` / `--kernel-name-base demangled` filter by kernel name, if you
   ever profile the normal path instead of `prof` mode.
 - `--target-processes all` follows children; harmless here, necessary if you
@@ -571,6 +586,29 @@ in Hz — divide by 1e9 for GHz and compare against the 1.59 GHz boost. On a 70 
 T4 under a dense FFMA loop, expect meaningfully less. Every "% of peak" in the
 post is computed against this number, not against the spec sheet.
 
+Or take the clock out of the comparison entirely. Colab sessions run as root
+and `nvidia-smi -lgc` is permitted, so `./colab.sh lock 900` pins the SM clock
+and `--clock-control none` carries that pin into the profile. The ceiling is
+set by cuBLAS, not by your kernels. Measured on a T4 at 4096³, 20 iterations:
+
+| lock | result | peak power |
+|---|---|---|
+| none | 930–1500 MHz, drifting all run | — |
+| 1245 MHz | every hand-written kernel holds; **cuBLAS sags to 930–990** | 70.96 W |
+| 1050 MHz | every hand-written kernel holds; **cuBLAS sags to 930–990** | 71.16 W |
+| **900 MHz** | **holds everywhere** — min == max == 900 over 157 samples | 63.38 W |
+
+cuBLAS is the densest row in the ladder and the one every `vs cuBLAS` ratio
+divides by, so a lock it cannot hold is worse than no lock: your kernels run at
+full clock while the baseline throttles, and every ratio comes out flattering.
+Nothing in `nvidia-smi` reports this — the lock is accepted, and only the
+clocks sampled during the run show the cap undercutting it.
+
+The cost of pinning is about 28% of absolute throughput (cuBLAS 4.89 → 4.44
+TFLOP/s), which is the price of every row being comparable. The `TF/GHz`
+column is the cross-check that the normalization is sound: cuBLAS lands at
+4.93–5.02 and `reg_block_nounroll` at 3.38–3.40 across all three locks.
+
 ### Issue-slot efficiency
 
 ```
@@ -621,11 +659,65 @@ not issuing. The ones that matter here:
 | `mio_throttle` | the memory-IO instruction queue is full — too many LDS/LDG in flight relative to math. | raise the register tile so each loaded value feeds more FMAs; vectorize to `LDS.128` |
 | `dispatch_stall` | the pipe the instruction needs is busy. | usually benign at high eta; it means you are near the issue limit |
 | `not_selected` | the warp was eligible but another won the round-robin. | **this is the good stall.** High `not_selected` with high eta means the scheduler has more work than slots. |
+| `math_pipe_throttle` | the warp is ready and the **FMA pipe itself** is what it is queuing for. | **the other good stall.** This is where a compute-bound kernel is supposed to end up; `not_selected` says the scheduler is saturated, this says the pipe is. |
+| `wait` | a fixed-latency dependency — the previous FFMA's result is not back and there is nothing else to run. | more **ILP**, not more occupancy: a bigger register tile gives each warp independent FFMAs to interleave. |
+| `no_instruction` | instruction-cache miss. | the counter that catches **over-unrolling**: a fully unrolled 128×128 inner loop is a lot of SASS, and the L0 I-cache is 8 KB. |
+| `branch_resolving` | waiting on a branch target. | near zero in an unrolled loop; nonzero means the `#pragma unroll` did not take. |
 
 The per-kernel story the ladder is meant to show: `naive` is
 `long_scoreboard`-dominated, `smem` moves it to `mio_throttle`/`barrier`,
 `regtile_serial` is `short_scoreboard`-dominated, and `regtile` converts most
-of it into `not_selected`.
+of it into `not_selected` and `math_pipe_throttle`.
+
+These eleven are the reasons this ladder argues about, not all of them. When
+they do not add up to the issue-slot deficit that `eta` implies, stop adding
+names to `metrics.txt` and run the whole histogram at once:
+
+```bash
+./colab.sh ncu-quick regtile     # --section WarpStateStats, every reason
+```
+
+### Register spills
+
+```
+l1tex__t_sectors_pipe_lsu_mem_local_op_ld.sum
+l1tex__t_sectors_pipe_lsu_mem_local_op_st.sum
+```
+
+**Both must be 0.** With an 8×8 register tile, `ptxas` can quietly spill to
+local memory, and nothing else in the metric set sees it: a spilled kernel
+still reports a plausible `launch__registers_per_thread`, and its spill
+traffic surfaces as `long_scoreboard`, indistinguishable from an ordinary
+global-memory stall. Local memory *is* global memory, per-thread and
+interleaved, so these are the counters that name it.
+
+`-Xptxas -v` at build time is the other half of the check — it prints `N bytes
+spill stores` — but it reports what `ptxas` reserved, not what the launch
+touched. A kernel can be allocated spill space and never use it.
+
+### Pipe mix and divergence
+
+```
+smsp__inst_executed_pipe_alu.sum
+smsp__inst_executed_pipe_xu.sum
+smsp__inst_executed_pipe_lsu.sum
+smsp__inst_executed_pipe_fp16.sum
+smsp__thread_inst_executed_per_inst_executed.ratio
+```
+
+An FMA-only view says `eta = 0.58` without saying where the other 0.42 of the
+issue slots went. **ALU** is integer and address math — exactly what unrolling
+is supposed to hoist out of the inner loop, so it is the counter that says
+whether the unroll paid. **XU** is the transcendental/conversion unit (`rsqrt`,
+`sin`, `exp`, some casts), irrelevant to GEMM and a red flag if nonzero.
+**LSU** is every `LDS`/`LDG`/`STS` issue, and is the pressure behind
+`mio_throttle`. **FP16** should be 0 for an FP32 ladder.
+
+`smsp__thread_inst_executed_per_inst_executed.ratio` is divergence: **32 means
+no divergence**, every lane active for every instruction. Below 32 some lanes
+are predicated off and burning issue slots for nothing. A GEMM on a size that
+is an exact multiple of the tile should read 32.00; a drop is usually the edge
+guard on a ragged size.
 
 ### Shared-memory bank conflicts
 
@@ -660,6 +752,8 @@ bank, a 4-way conflict on every load; `As[k][m]` makes them contiguous.
 ```
 l1tex__t_sectors_pipe_lsu_mem_global_op_ld.sum
 l1tex__t_requests_pipe_lsu_mem_global_op_ld.sum
+smsp__sass_data_bytes_mem_global_op_ld.sum
+smsp__sass_data_bytes_mem_global_op_st.sum
 l1tex__t_sectors_pipe_lsu_mem_global_op_st.sum
 l1tex__t_requests_pipe_lsu_mem_global_op_st.sum
 ```
@@ -671,11 +765,68 @@ of which touches some number of *sectors*.
 sectors per request = sectors / requests
 ```
 
-`4.0` is a perfectly coalesced 128-byte warp load. Higher means the warp is
-touching more cache lines than it needs — the symptom of a strided or
-transposed access pattern. This is the counter behind the "BK must be at least
-8" argument: with `float4` loads, 32 lanes × 16 B = 512 B = 4 requests of 4
-sectors each.
+`4.0` is a perfectly coalesced 128-byte **scalar** warp load: 32 lanes × 4 B =
+128 B = 4 sectors.
+
+**But 4.0 is not a universal target, and treating it as one marks every
+vectorized kernel as broken.** `ncu` counts one request per warp *instruction*
+whatever its width, so a perfectly coalesced `LDG.128` is 32 lanes × 16 B =
+512 B = **16 sectors in one request**. `reg_block_tiling` measures exactly
+16.00, and it is doing the right thing. The ideal scales with access width:
+
+| access | bytes per warp | ideal sectors/request |
+|---|---|---|
+| `LDG.32` (scalar `float`) | 128 | 4 |
+| `LDG.64` (`float2`) | 256 | 8 |
+| `LDG.128` (`float4`) | 512 | 16 |
+
+So the width has to be divided out before anything can be compared across the
+ladder:
+
+```
+sector efficiency = (smsp__sass_data_bytes_mem_global_op_ld.sum / 32)
+                    / l1tex__t_sectors_pipe_lsu_mem_global_op_ld.sum
+```
+
+`sass_data_bytes` is what the instructions **asked for** — each unique address
+counted once, confirmed below — and `t_sectors` is what the L1 **fetched** to
+satisfy them. So this is the fraction of every fetched 32 B sector that was
+actually wanted. **100% is perfect for an `LDG.32` and an `LDG.128` alike.**
+Below 100% is over-fetch: the strided or transposed access pattern the "BK
+must be at least 8" argument is about.
+
+Read it as *approximately* 100%, not as a hard ceiling. The two counters are
+taken at different stages — bytes at SM instruction issue, sectors at the L1
+tag stage — so they need not reconcile exactly, and the measured ladder sits
+at 101–102% for five of the register-tiled kernels (16.00 ideal
+sectors/request against 15.76 counted). The check passes anything ≥ 99%.
+
+> **Do not use `l1tex__t_bytes_*` as the numerator.** It looks like the right
+> metric and is not: on a T4 it is `t_sectors * 32` *exactly* — both are
+> measured at the same tag stage, so it is bytes fetched, not bytes wanted.
+> The ratio comes out to 1.000 for every kernel ever profiled, which is a
+> check that can only pass. Verified directly:
+> `343,597,383,680 / 10,737,418,240 = 32.0`.
+
+Worked through on the measured `naive_32x8`, which is the case that shows why
+the raw ratio misleads. Its two loads differ:
+
+| load | unique bytes wanted | sectors fetched | efficiency |
+|---|---|---|---|
+| B, coalesced across 32 lanes | 128 | 4 | 100% |
+| A, all 32 lanes read one element | 4 | 1 | 12.5% |
+| **combined** | **132 per 2 requests** | **5** | **82.5%** |
+
+That is also why it measures **2.5** sectors per request rather than 4 — the
+mean of 4 and 1. A fixed 4.0 threshold would have scored the naive kernel as
+*better than perfect* while failing the vectorized ones.
+
+Over-fetch is not automatically waste, which is why the check reports the L1
+hit rate next to it. The A load pulls a 32 B sector to use 4 bytes of it, but
+iterations `k+1 … k+7` want the rest of that sector and hit in L1 —
+`naive_32x8` measures an **87.0% L1 hit rate**, so the sector is paid for once
+and reused seven times. The efficiency number is per-instruction; the L1 hit
+rate is what says whether the over-fetch was recovered.
 
 ### DRAM traffic
 
@@ -691,27 +842,174 @@ roughly 254 GB/s of traffic — this is where that is checked. `dram__bytes_read
 also tells you the effective reuse factor: a GEMM that reads
 `2 * M*K*4` bytes has perfect tile reuse; naive reads vastly more.
 
-### L2 and occupancy
+### The cache hierarchy
 
 ```
+l1tex__t_sector_hit_rate.pct
 lts__t_sector_hit_rate.pct
-sm__warps_active.avg.pct_of_peak_sustained_active
-launch__registers_per_thread
-launch__shared_mem_per_block_static
-launch__occupancy_limit_registers
+lts__throughput.avg.pct_of_peak_sustained_elapsed
 ```
 
-`lts__t_sector_hit_rate.pct` is the L2 hit rate, which is the thing CTA
+`lts__t_sector_hit_rate.pct` is the **L2 hit rate**, the thing CTA
 rasterization (`GROUP_M`) is supposed to move: reordering which CTAs run
 together changes how much of B is still in L2 when the next row of CTAs asks
-for it.
+for it. It is the single most useful number for a tiling or scheduling change,
+because it is where tile reuse *between* CTAs shows up — reuse inside a CTA
+never reaches L2 at all.
 
-`sm__warps_active...` is **achieved** occupancy. Compare it against the
-theoretical limit from `launch__occupancy_limit_registers` and the register
-count. For the 128×128 kernel the target is 2 CTAs per SM, 8 warps per SM, 2
-warps per sub-partition — low by CUDA-tutorial standards and entirely fine,
-because the register tile gives each warp enough independent FFMAs to hide
-latency without more warps. Occupancy is a means, not a goal.
+Read the three together with `dram__throughput`, top to bottom. The common
+trap is a kernel whose DRAM % is low — "memory is idle, so I must be
+compute-bound" — while `lts__throughput` sits at 70% of peak. That kernel is
+**L2-bound**, and nothing in the DRAM numbers says so. The table report's
+`CHECK cache hierarchy` row prints all four side by side and flags that case.
+
+A GEMM should *miss* in L1 and *hit* in L2: each CTA streams its A and B
+slices once, so there is no L1 reuse to have, but the neighbouring CTA pulled
+the same tile moments ago.
+
+### Occupancy, and which budget binds it
+
+```
+sm__warps_active.avg.pct_of_peak_sustained_active
+sm__maximum_warps_per_active_cycle_pct
+launch__registers_per_thread
+launch__shared_mem_per_block_static
+launch__shared_mem_per_block_dynamic
+launch__occupancy_limit_registers
+launch__occupancy_limit_shared_mem
+launch__occupancy_limit_warps
+launch__occupancy_limit_blocks
+```
+
+`sm__warps_active...` is **achieved** occupancy;
+`sm__maximum_warps_per_active_cycle_pct` is **theoretical** occupancy. A gap
+between them is a scheduling problem (tail waves, imbalance); theoretical
+being low in the first place is a budget problem, and the four
+`launch__occupancy_limit_*` metrics say which budget.
+
+All four are **in CTAs per SM, so the smallest one is the limiter.** The
+register limit on its own cannot tell you whether registers, shared memory or
+the warp slots are what is in the way — and tuning the one that is not binding
+changes nothing. The table report derives this into one row:
+
+```
+CHECK occupancy limiter,bound by shared mem -- 2 block(s)/SM, 25.0% theoretical, 22.1% achieved
+```
+
+`launch__shared_mem_per_block_dynamic` is 0 unless the kernel uses
+`extern __shared__`. It is the half of the SMEM budget that does **not** show
+up in `-Xptxas -v`, which only knows about statically sized arrays.
+
+For the 128×128 kernel the target is 2 CTAs per SM, 8 warps per SM, 2 warps
+per sub-partition — low by CUDA-tutorial standards and entirely fine, because
+the register tile gives each warp enough independent FFMAs to hide latency
+without more warps. Occupancy is a means, not a goal.
+
+### Wave quantization
+
+```
+launch__grid_size
+launch__block_size
+launch__waves_per_multiprocessor
+```
+
+`launch__waves_per_multiprocessor` is the grid measured in machine-fulls: how
+many times over the grid fills every SM at the occupancy above. **1.1 waves
+means one full wave plus a tail holding a tenth of the CTAs** — and that tail
+costs a full wave of wall clock while most of the GPU sits idle. 1.1 waves
+wastes `(2 - 1.1) / 2 = 45%` of the kernel's SM-time.
+
+No other metric in the set can see this. The tail wave's CTAs run at full
+efficiency: same stall mix, same eta, same bank conflicts. There are just too
+few of them. The only tell is the wave count and the duration.
+
+The fix is a grid that divides evenly into the machine — which on a T4 means
+tile sizes chosen against 40 SMs, not against powers of two. This also makes
+small sizes misleading: at 1024³ with 128×128 tiles the grid is 64 CTAs, under
+two waves on a 40-SM card, and the ladder's ordering can invert purely on
+quantization. It is one reason the benchmarks run at 4096³.
+
+### Keeping the list honest
+
+**A misspelled metric name is silent.** `ncu` does not reject it, does not
+warn, and does not exit nonzero — it reports the metric with the value `n/a`
+and returns success:
+
+```
+"...","Command line profiler metrics","totally__bogus_metric.sum","","n/a"
+```
+
+In a 61-row table that is indistinguishable from a counter the kernel
+legitimately did not exercise, and it is why every check in the table report
+treats a missing value as `n/a` rather than as a pass. Metric names are also
+not portable across architectures, so a list that works on a T4 can be wrong
+the first time it meets an `sm_90` session.
+
+```bash
+./colab.sh ncu-check              # collect metrics.txt at 1024, flag the holes
+```
+
+It collects the whole list at a small size and names anything that came back
+`n/a` or missing. Run it after editing `metrics.txt`.
+
+It works by *collecting*, not by checking names against a list, because
+`ncu --query-metrics` is not a complete inventory: the entire `launch__*`
+family and `sm__maximum_warps_per_active_cycle_pct` are absent from its 1886
+entries on a T4 and collect perfectly well. Validating against it reports
+eleven false failures. Collection also exercises the `.rollup.submetric`
+suffixes, which a name check cannot see at all — `l1tex__t_sectors` is a real
+base name and `l1tex__t_sectors.avg_per_cycle_elapsed` may still be wrong.
+
+To find the right spelling for one that came back `n/a`:
+
+```bash
+ncu --query-metrics-mode suffix --metrics l1tex__t_sectors   # valid rollups
+```
+
+Each metric also costs replay passes, and `ncu` replays the whole kernel per
+pass, so `metrics.txt` is a budget, not a wish list. The current set is a
+couple of minutes per kernel at 4096³; `--set full` is tens of minutes.
+
+### What the table report adds
+
+`./colab.sh ncu` writes two files: `reports/KERNEL.ncu.csv`, which is `ncu`'s
+own long-form output, and `reports/KERNEL.table.csv`, which is the one to
+read. `ncu_table.py` pivots it into one column per kernel and puts two
+sections above the raw counters.
+
+**`-- derived`** — the quantities the post actually quotes, which are mostly
+ratios the raw counters only imply: `eta`, achieved DRAM GB/s, the FMA/ALU/LSU
+share of issued instructions, L1 and L2 hit rates, sectors per request *and*
+sector efficiency, local-memory sectors, the binding occupancy limit, and
+tail-wave waste.
+
+**`-- checks`** — those quantities adjudicated, so a regression announces
+itself instead of sitting in row 47 of an 80-row table:
+
+```
+CHECK register spills      SPILLING -- 6,291,456 local sectors (ld 4,194,304 / st 2,097,152)
+CHECK warp divergence      DIVERGENT -- 24.60/32 threads active per inst, 23.1% of lane-slots wasted
+CHECK wave quantization    QUANTIZED -- 1.10 waves; the tail wave leaves most SMs idle for 45% ...
+CHECK global coalescing    ok -- 100.0% sector efficiency, 16.00 sectors/req
+CHECK cache hierarchy      L1 hit 12.3%, L2 hit 31.4%, L2 71.2% of peak, DRAM 18.0% of peak  <- L2-bound
+CHECK occupancy limiter    bound by shared mem -- 2 block(s)/SM, 25.0% theoretical, 22.1% achieved
+```
+
+Every check reads `ok`, a loud failure word, or `n/a` — **it never passes by
+default.** A profile taken before a metric joined `metrics.txt` lacks it, and
+the check says `n/a -- local-memory sectors not in this profile` rather than
+reporting zero spills. If you see `n/a`, reprofile; do not read it as a pass.
+
+`--only-raw` suppresses both sections, and `--raw` strips the thousands
+separators for feeding into something else.
+
+Three things stay deliberately outside this table:
+
+| gap | why the table cannot cover it | what to run |
+|---|---|---|
+| the full stall histogram | `metrics.txt` carries the reasons this ladder argues about, not all ~20 | `./colab.sh ncu-quick` (`--section WarpStateStats`) |
+| *which instruction* is to blame | every counter here is a kernel-wide total | `./colab.sh ncu-source` |
+| power / thermal throttling | `ncu` cannot see it at all | `./colab.sh dmon`, or the `[clock]` block |
 
 ---
 
@@ -736,7 +1034,8 @@ exactly the shape you want for a comparison table.
 The underlying command, if you are in a notebook or an ssh session:
 
 ```bash
-ncu --target-processes all --clock-control none --launch-count 1 \
+ncu --target-processes all --clock-control none \
+    --launch-skip 3 --launch-count 1 \
     --metrics $(grep -vE '^[[:space:]]*(#|$)' metrics.txt | paste -sd,) \
     --csv ./gemm prof regtile 4096 > reports/regtile.ncu.csv
 ```
@@ -754,7 +1053,64 @@ ncu --set detailed --section WarpStateStats --section SchedulerStats \
 
 Start here when a kernel is unexpectedly slow. `SpeedOfLight` tells you whether
 you are compute- or memory-limited; `WarpStateStats` tells you what the warps
-were waiting for.
+were waiting for — **every** stall reason, not the subset in `metrics.txt`,
+which is why this is the right command when the breakdown in the table does
+not account for the issue-slot deficit that `eta` implies.
+
+### Which instruction is to blame
+
+Every counter in §6 is a kernel-wide total. `short_scoreboard` at 17% of
+warp-cycles does not say *which* `LDS` caused it, and in a 128×128 inner loop
+there are hundreds of candidates.
+
+```bash
+./colab.sh ncu-source regtile      # defaults to size 2048
+```
+
+This collects `--section SourceCounters --import-source yes`, which attributes
+stall samples to individual SASS instructions and — via `-lineinfo`, already
+in the Makefile's `CFLAGS` — back to `.cu` source lines. It writes both
+`reports/regtile.source.ncu-rep` and a `reports/regtile.source.csv` of the
+per-line table.
+
+The CSV is sortable, but the GUI is better here: open the report, go to the
+**Source** page, and set the view to Source/SASS side by side. Sort by stall
+samples and the specific `LDS` or `IMAD` is the top row. This is the one view
+that cannot be reproduced from the CSV metric set.
+
+### Throttling, which ncu cannot see
+
+A kernel slowed by the 70 W power cap has the *same counters* as a fast one —
+same instruction counts, same stall mix — and simply takes longer. No
+profiler metric distinguishes the two; only the driver knows, and only while
+it is happening.
+
+`run` and `bench` already sample the driver's throttle reasons alongside the
+clock, and the `[clock]` block reports them:
+
+```
+[clock] THROTTLED: power cap active in 3/5 samples,
+[clock] hw slowdown 0/5, thermal 1/5. ncu cannot see this -- ...
+```
+
+which is also what distinguishes "the runtime ignored the lock" from "the
+power cap undercut the lock" in the `lock NOT HELD` message. For a live view
+while something else runs:
+
+```bash
+./colab.sh dmon 30                # nvidia-smi dmon -s pucvm
+```
+
+```
+# gpu    pwr  gtemp     sm   mclk   pclk  pviol  tviol
+# Idx      W      C      %    MHz    MHz      %   bool
+    0     30     64      0   5000    900      0      0
+```
+
+**`pviol`** is the percentage of the interval clocked down by the power cap and
+**`tviol`** is the thermal equivalent; `pwr` against the 70 W cap and a steady
+`pclk` are the corroborating columns. Any nonzero `pviol` means the GFLOP/s
+measured alongside it are partly a measurement of the power cap.
 
 ### Targeted questions
 
@@ -846,18 +1202,41 @@ A workable order of operations when a kernel disappoints:
 
 1. **Is it correct?** `pass` in the harness table. A `FAIL` kernel's counters
    are noise.
-2. **Registers and SMEM**, from `-Xptxas -v` at build time. If registers per
+2. **Did the clock hold?** The `[clock]` block. A throttled run is a
+   measurement of the power cap, and every counter below it will look fine
+   while the duration is wrong. Nothing in `ncu` can tell you this.
+3. **Read the `-- checks` block** of `reports/KERNEL.table.csv` before
+   anything else. It is there to catch the four failures that *disguise
+   themselves as other problems*:
+   - **spills** read as `long_scoreboard`, indistinguishable from an ordinary
+     global-memory stall;
+   - **wave quantization** leaves every other metric looking healthy — the
+     tail wave's CTAs run perfectly, there are just too few of them;
+   - **divergence** inflates instruction counts without inflating work;
+   - an **L2-bound** kernel reads as "memory idle" on the DRAM metrics.
+
+   Chasing the stall histogram first, with any of these live, means tuning the
+   wrong thing. Treat `n/a` as "unknown, reprofile", not as a pass.
+4. **Registers and SMEM**, from `-Xptxas -v` at build time. If registers per
    thread crossed a cliff (255, or whatever drops you below the CTA count you
    designed for), nothing downstream will make sense. Cross-check with
-   `launch__registers_per_thread` and `launch__occupancy_limit_registers`.
-3. **SpeedOfLight.** Compute % and memory % of peak. Both low is the
+   `launch__registers_per_thread` and the `CHECK occupancy limiter` row, which
+   says which of the four budgets actually binds — tuning a budget that is not
+   the smallest changes nothing.
+5. **SpeedOfLight.** Compute % and memory % of peak. Both low is the
    interesting case — it means the kernel is latency-bound rather than
    throughput-bound, and the stall histogram is where to go next.
-4. **WarpStateStats.** Pick the top stall reason and map it through the table
-   in §6. `not_selected` at the top is the good outcome.
-5. **The specific counter for the specific claim.** Bank conflicts for a layout
-   change, sectors/request for an access-pattern change, `lts__t_sector_hit_rate`
-   for a rasterization change, `dram__bytes_read` for a tiling change.
+6. **WarpStateStats.** Pick the top stall reason and map it through the table
+   in §6. `not_selected` or `math_pipe_throttle` at the top is the good
+   outcome. Use `ncu-quick` rather than the `metrics.txt` subset — the subset
+   is chosen for this ladder's argument and may not account for the deficit.
+7. **The specific counter for the specific claim.** Bank conflicts for a layout
+   change, sector *efficiency* for an access-pattern change (not
+   sectors/request, which moves with access width),
+   `lts__t_sector_hit_rate` for a rasterization change, `dram__bytes_read` for
+   a tiling change.
+8. **Which instruction?** `./colab.sh ncu-source` when you know the stall
+   reason but not the line that causes it.
 6. **Derive the rate yourself and check it against the harness.**
    `2 * M*N*K / gpu__time_duration` should match the TFLOP/s the benchmark
    printed, modulo the profiler's cold caches.
@@ -896,6 +1275,7 @@ Useful sanity numbers for a T4, so you know when to be suspicious:
 | `undefined reference to kernel_registry()` | You compiled a kernel file without `harness.cu`. Use `make bin/<file>`, not `nvcc kernels/<file>.cu`. |
 | ncu numbers that drift run to run | `--clock-control none` lets the clock float. That is deliberate (see §5) — derive % of peak from the measured clock, or switch to `--clock-control base` when comparing two profiles directly. |
 | ncu takes forever | `--set full` replays per pass. Drop to `--metrics` from `metrics.txt`, or profile at 2048³. |
+| GFLOP/s drift run to run, or between rows of one run | The clock is floating. `COLAB_LOCK_SM=900 ./colab.sh bench` pins it, and the `[clock]` block says whether the pin held. 900 is the measured ceiling for the full ladder (see §5); above it cuBLAS throttles on the power cap while your kernels do not, which quietly inflates every `vs cuBLAS` ratio. |
 | Colab session dies mid-run | Free-tier idle/wall limits. `./colab.sh up` re-provisions; `build`/`run` re-sync automatically. |
 | the timing table is implausibly fast | The kernel was optimized away or wrote nothing. Check the `check` column, and that `C` is actually written. |
 
@@ -910,7 +1290,9 @@ Useful sanity numbers for a T4, so you know when to be suspicious:
 | FP32 lanes | 64 per SM (4 sub-partitions × 16), 2560 total |
 | warp schedulers | 4 per SM, one per sub-partition |
 | FFMA issue | one warp instruction per sub-partition every **2** cycles |
+| base clock | 585 MHz (what `ncu --clock-control base` pins to) |
 | boost clock | 1590 MHz (sustained is lower; it is a 70 W card) |
+| sustained clock | ≈ 900 MHz under the full ladder at 4096³ — power-capped, set by cuBLAS. The highest lock that holds; see §5 |
 | peak FP32 | ≈ 8.1 TFLOP/s |
 | memory | 16 GB GDDR6, ≈ 320 GB/s |
 | L2 | 4 MB |

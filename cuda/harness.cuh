@@ -45,6 +45,14 @@
 
 inline int ceil_div(int a, int b) { return (a + b - 1) / b; }
 
+// Launches thrown away before any measurement, so the clocks have settled and
+// the instruction cache is warm by the time the timed loop starts. `prof` mode
+// runs the same number before the launch ncu profiles, which is why colab.sh
+// passes `--launch-skip` with this value: the profiled launch is then in the
+// same state as a timed one. colab.sh reads the number straight out of this
+// line, so keep the literal where it is.
+inline constexpr int kWarmupLaunches = 3;
+
 // Every launcher has this signature; the harness never sees a tile parameter.
 using LaunchFn = void (*)(int M, int N, int K, const float* A, const float* B,
                           float* C);

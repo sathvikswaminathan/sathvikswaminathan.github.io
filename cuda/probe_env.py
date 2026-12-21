@@ -67,6 +67,41 @@ elif "RmProfilingAdminOnly: 1" in params:
 section("Is this session root?")
 print(run("id"))
 
+section("Clock control: can this runtime pin the SM clock?")
+# `nvidia-smi -lgc` needs the GPU's control plane, which a VM may not hand
+# over. Ask the GPU rather than assuming either answer: lock to a mid clock,
+# read it back, and reset. A lock also sets a floor, so an idle GPU that
+# honoured it reports the locked clock instead of its idle clock.
+#
+# This only settles whether the lock is *permitted*, which on Colab it is:
+# the session is root and -lgc goes through. Whether a 70 W T4 can *hold* a
+# given clock under a sustained GEMM is a separate question that an idle probe
+# cannot answer -- that is what the [clock] block in `./colab.sh bench` is for.
+# Measured there: 900 MHz holds the whole ladder, 1050 and 1245 hold every
+# hand-written kernel and let cuBLAS alone sag to ~930 MHz on the power cap.
+supported = run("nvidia-smi --query-supported-clocks=gr --format=csv,noheader "
+                "| tr -d ' MHz' | sort -n | uniq")
+clocks = [int(c) for c in supported.split() if c.isdigit()]
+if not clocks:
+    print("could not read supported clocks:", supported.splitlines()[:2])
+else:
+    want = min(clocks, key=lambda c: abs(c - 900))
+    print(f"supported: {clocks[0]}..{clocks[-1]} MHz ({len(clocks)} steps), "
+          f"testing {want} MHz")
+    run("nvidia-smi -pm 1")
+    lock_out = run(f"nvidia-smi -lgc {want},{want}")
+    got = run("nvidia-smi --query-gpu=clocks.current.sm "
+              "--format=csv,noheader,nounits").strip()
+    run("nvidia-smi -rgc")
+    if got.isdigit() and abs(int(got) - want) <= 15:
+        print(f">>> OK: clocks CAN be locked (asked {want}, read back {got}).")
+        print(f">>>     Use: COLAB_LOCK_SM={want} ./colab.sh bench")
+    else:
+        print(f">>> NO: asked for {want} MHz, GPU reads {got or '?'} MHz.")
+        print(f">>>     {lock_out.splitlines()[0] if lock_out else 'no output'}")
+        print(">>>     Benchmarks run at a floating clock; compare kernels on "
+              "the harness TF/GHz column.")
+
 section("Live ncu smoke test")
 smoke = r"""
 #include <cstdio>

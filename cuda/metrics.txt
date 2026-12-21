@@ -1,6 +1,14 @@
 # Nsight Compute metrics collected for every kernel in the post.
 # One per line; blank lines and # comments are stripped by colab.sh.
 # Each group is annotated with the claim in the post it is meant to check.
+#
+# Every name here is validated against the runtime by `./colab.sh ncu-check`,
+# which diffs this file against `ncu --query-metrics`. Run it after editing:
+# one bad name makes ncu exit nonzero for every kernel in `ncu-all`.
+#
+# Each metric costs replay passes, and ncu replays the whole kernel per pass,
+# so this list is the budget. At 4096^3 the set below is a couple of minutes
+# per kernel; `--set full` is tens of minutes.
 
 # --- kernel duration, the denominator for every GB/s and FLOP/s derived below
 gpu__time_duration.sum
@@ -23,13 +31,60 @@ sm__sass_thread_inst_executed_op_ffma_pred_on.sum
 # --- CUDA cores, so a nonzero tensor pipe would invalidate the comparison
 sm__inst_executed_pipe_tensor.sum
 
-# --- where the idle slots go: the stall-reason breakdown behind the traces
+# --- the other pipes. An FMA-only view says "eta is 0.6" without saying what
+# --- the other 0.4 of the issue slots went to. ALU is integer/address math --
+# --- the index arithmetic an unrolled inner loop is supposed to hoist out --
+# --- XU is the transcendental/conversion unit (rsqrt, sin, exp, some casts),
+# --- LSU is every LDS/LDG/STS issue and is what fills the MIO queue behind
+# --- mio_throttle, and FP16 should be 0 for an FP32 ladder.
+smsp__inst_executed_pipe_alu.sum
+smsp__inst_executed_pipe_xu.sum
+smsp__inst_executed_pipe_lsu.sum
+smsp__inst_executed_pipe_fp16.sum
+
+# --- warp divergence. 32 means every thread in the warp was active for every
+# --- instruction; anything less is predicated-off or diverged lanes doing no
+# --- work but costing issue slots. A GEMM with a clean M/N tiling should be at
+# --- 32.0 exactly, and a drop is usually the edge-guard branch on a size that
+# --- is not a multiple of the tile.
+smsp__thread_inst_executed_per_inst_executed.ratio
+
+# --- where the idle slots go: the stall-reason breakdown behind the traces.
+# --- This is a subset chosen for the ladder's story; `./colab.sh ncu-quick`
+# --- runs --section WarpStateStats, which reports every reason at once and is
+# --- the right thing to reach for when the breakdown below does not add up.
 smsp__warp_issue_stalled_long_scoreboard_per_warp_active.pct
 smsp__warp_issue_stalled_short_scoreboard_per_warp_active.pct
 smsp__warp_issue_stalled_barrier_per_warp_active.pct
 smsp__warp_issue_stalled_mio_throttle_per_warp_active.pct
 smsp__warp_issue_stalled_dispatch_stall_per_warp_active.pct
 smsp__warp_issue_stalled_not_selected_per_warp_active.pct
+# --- math_pipe_throttle is the *good* stall: the warp is ready and the FMA
+# --- pipe itself is the thing it is queuing for, which is where a compute-
+# --- bound kernel is supposed to end up.
+smsp__warp_issue_stalled_math_pipe_throttle_per_warp_active.pct
+# --- wait is fixed-latency dependency: the result of the previous FFMA is not
+# --- back yet and there is no other warp to run. It is the stall that more
+# --- ILP (a bigger register tile) removes, not more occupancy.
+smsp__warp_issue_stalled_wait_per_warp_active.pct
+# --- no_instruction is an instruction-cache miss. A fully unrolled 128x128
+# --- inner loop is a lot of SASS, and this is the counter that says the
+# --- unrolling overran the 8 KB L0 I-cache.
+smsp__warp_issue_stalled_no_instruction_per_warp_active.pct
+# --- branch_resolving: waiting on a branch target. Should be near zero in an
+# --- unrolled loop; nonzero means the unroll did not happen.
+smsp__warp_issue_stalled_branch_resolving_per_warp_active.pct
+
+# --- register spills. With a 8x8 register tile ptxas can quietly spill to
+# --- local memory, and nothing above sees it: a spilled kernel still reports
+# --- a plausible registers/thread, and its spill traffic shows up as
+# --- long_scoreboard, indistinguishable from a global-memory stall. Local
+# --- memory is per-thread global memory, so these are the counters that name
+# --- it. Both must be 0. (`-Xptxas -v` at compile time is the other half of
+# --- this check -- it prints "N bytes spill stores" -- but it reports what
+# --- ptxas reserved, not what the launch actually touched.)
+l1tex__t_sectors_pipe_lsu_mem_local_op_ld.sum
+l1tex__t_sectors_pipe_lsu_mem_local_op_st.sum
 
 # --- shared-memory bank conflicts: wavefronts per instruction should be 1.0
 # --- with no conflicts (checks the A-transpose store conflict and the warp-tile
@@ -41,10 +96,28 @@ smsp__inst_executed_op_shared_st.sum
 l1tex__data_bank_conflicts_pipe_lsu_mem_shared_op_ld.sum
 l1tex__data_bank_conflicts_pipe_lsu_mem_shared_op_st.sum
 
-# --- global sector efficiency: sectors per request should be 4.0 for a fully
-# --- coalesced 128-byte warp load (the BK >= 8 argument)
+# --- global sector efficiency. Sectors per request is 4.0 for a fully
+# --- coalesced *scalar* warp load (the BK >= 8 argument) but 16.0 for an
+# --- equally perfect LDG.128, because ncu counts one request per warp
+# --- instruction whatever its width -- so the ratio alone cannot grade a
+# --- vectorized kernel, and a fixed 4.0 target marks every float4 load as
+# --- 4x uncoalesced. smsp__sass_data_bytes is what makes it width-agnostic:
+# --- the bytes the instructions actually asked for, counting each unique
+# --- address once, so
+# ---     efficiency = (sass_data_bytes / 32) / t_sectors
+# --- is the fraction of every fetched 32 B sector that was wanted. 100% is
+# --- perfect for an LDG.32 and an LDG.128 alike. Not a hard ceiling, though:
+# --- the two counters are taken at different stages (bytes at SM issue,
+# --- sectors at the L1 tag stage), and the ladder measures 101-102% on
+# --- several kernels. Read it as ~100%.
+# ---
+# --- NOT l1tex__t_bytes_*: that one is t_sectors * 32 exactly (bytes
+# --- *fetched*, measured at the same tag stage), so the ratio above would be
+# --- 1.0 for every kernel ever profiled -- a check that can only pass.
 l1tex__t_sectors_pipe_lsu_mem_global_op_ld.sum
 l1tex__t_requests_pipe_lsu_mem_global_op_ld.sum
+smsp__sass_data_bytes_mem_global_op_ld.sum
+smsp__sass_data_bytes_mem_global_op_st.sum
 # --- L1 wavefronts per request: distinct 128-byte lines a warp touches per
 # --- load, which is what the L1 actually spends a cycle on. This, not sectors
 # --- per request, is what predicts the naive kernel's block-shape sweep
@@ -62,11 +135,36 @@ dram__bytes_read.sum
 dram__bytes_write.sum
 dram__throughput.avg.pct_of_peak_sustained_elapsed
 
-# --- L2 hit rate, which is what rasterization (GROUP_M) is supposed to move
+# --- the cache hierarchy, top to bottom. L2 hit rate is what rasterization
+# --- (GROUP_M) is supposed to move. L1 hit rate matters once the kernel stops
+# --- streaming: a tiled kernel whose A/B slices still fit should be hitting.
+# --- lts__throughput says whether L2 is the stage that is saturated, which is
+# --- the common answer for a memory-bound kernel that DRAM % says is idle.
 lts__t_sector_hit_rate.pct
+lts__throughput.avg.pct_of_peak_sustained_elapsed
+l1tex__t_sector_hit_rate.pct
 
-# --- occupancy and register pressure, to confirm 2 CTAs / 4 warps per SMSP
+# --- wave quantization / the tail effect. waves_per_multiprocessor is the
+# --- grid measured in machine-fulls: 1.1 waves is one full wave plus a tail
+# --- that occupies a tenth of the SMs and costs a whole wave of wall clock.
+# --- Nothing in the stall or throughput metrics can see this -- the second
+# --- wave's CTAs run at full efficiency, there are just too few of them.
+launch__grid_size
+launch__block_size
+launch__waves_per_multiprocessor
+
+# --- occupancy, and which budget actually binds it. All four occupancy_limit
+# --- metrics are in CTAs per SM, so the smallest one is the limiter; the
+# --- register limit alone cannot tell you whether registers, SMEM or the warp
+# --- slots are the thing in the way. shared_mem_per_block_dynamic is 0 unless
+# --- a kernel uses extern __shared__, and is the half of the SMEM budget that
+# --- does not show up in -Xptxas -v.
 sm__warps_active.avg.pct_of_peak_sustained_active
+sm__maximum_warps_per_active_cycle_pct
 launch__registers_per_thread
 launch__shared_mem_per_block_static
+launch__shared_mem_per_block_dynamic
 launch__occupancy_limit_registers
+launch__occupancy_limit_shared_mem
+launch__occupancy_limit_warps
+launch__occupancy_limit_blocks

@@ -13,13 +13,50 @@
 #     ./colab.sh run [args...]      build + ./gemm args...   (default: all 4096 20)
 #     ./colab.sh bench              build + ./gemm all 4096 20, tee'd to reports/
 #     ./colab.sh solo FILE [args]   build + run ONE kernel file as its own
-#                                   binary, e.g. `solo 02_regtile 4096 20`
+#                                   binary. args are the harness's own:
+#                                   <kernel|all> [size] [iters], so
+#                                   `solo 00_naive all 4096 20`. A bare
+#                                   `solo 00_naive` defaults to all 4096 20.
+#                                   Note the `all` -- argv[1] is the kernel
+#                                   selector, so `solo 00_naive 4096 20` is
+#                                   read as the kernel name "4096" and exits
+#                                   with `unknown kernel '4096'`.
 #     ./colab.sh naive              build + run the standalone naive kernel
 #     ./colab.sh list               the kernel ladder
-#     ./colab.sh clocks             current / max / supported SM clocks
+#     ./colab.sh clocks             current / max / supported / locked SM clocks
 #
-#   Clocks are reported at two scales, because Colab does not permit locking
-#   them and a T4 boosts and then sags under a sustained GEMM:
+#   Every timed row is the mean of [iters] launches (default 20), taken after
+#   kWarmupLaunches (harness.cuh, currently 3) warm-up launches that are issued
+#   and synced before the start event is recorded -- no warm-up is inside the
+#   timed region.
+#
+#   CLOCKS
+#     ./colab.sh lock [MHz]         pin the SM clock ($COLAB_LOCK_SM, else 900)
+#     ./colab.sh unlock             hand the clock back to the driver
+#
+#   A T4 is a 70 W card that boosts to 1590 MHz and then sags under a sustained
+#   GEMM, so an unlocked run measures the kernel and the clock at the same time.
+#   Set COLAB_LOCK_SM to pin the clock for every run/bench/solo/naive:
+#
+#       COLAB_LOCK_SM=900 ./colab.sh bench
+#       COLAB_LOCK_SM=900 ./colab.sh lock      # or pin it once for the session
+#
+#   Locking does work on a Colab T4 -- the session is root and `nvidia-smi
+#   -lgc` is permitted -- but it is still best effort and is never assumed to
+#   have worked. Every lock is read back from the driver, and clock_report then
+#   checks the clocks actually sampled during the run against the requested
+#   value, because a lock above what the card can hold is accepted by the
+#   driver and then quietly undercut by the power cap.
+#
+#   900 MHz is the default because it is the highest clock measured to hold for
+#   the whole ladder at 4096^3 (min == max == 900 over 157 samples, 63 W peak
+#   against a 70 W cap). Higher does not survive cuBLAS: at a 1050 or 1245 MHz
+#   lock every hand-written kernel holds, and cuBLAS alone sags to 930-990 MHz
+#   with power pinned at 71 W. It is the densest row in the table and the one
+#   every "vs cuBLAS" ratio divides by, so letting it throttle while the rows
+#   above it run at full clock flatters every kernel in the ladder.
+#
+#   Unlocked, or when the lock is refused, the clock is reported at two scales:
 #     - the harness prints an SM MHz column per row, sampled inside that row's
 #       own timed loop -- cuBLAS included, since that is the row every other
 #       row is divided by;
@@ -32,12 +69,61 @@
 #   NSIGHT
 #     ./colab.sh nsight-install     install ncu/nsys on the runtime if missing
 #     ./colab.sh ncu KERNEL [SIZE]        metrics.txt -> reports/KERNEL.ncu.csv
+#                                         (+ KERNEL.table.csv, the readable form)
 #     ./colab.sh ncu-all [SIZE]           metrics.txt for every kernel
+#     ./colab.sh ncu-table [KERNEL...]    one column per kernel, metric per row,
+#                                         from profiles already in reports/
+#     ./colab.sh ncu-check                validate metrics.txt against the GPU
 #     ./colab.sh ncu-quick KERNEL [SIZE]  stall + scheduler sections, to stdout
+#     ./colab.sh ncu-source KERNEL [SIZE] per-source-line stall sampling
 #     ./colab.sh ncu-rep KERNEL [SIZE]    full .ncu-rep for the GUI (slow)
 #     ./colab.sh ncu-raw KERNEL [SIZE] -- ncu args...   anything else
 #     ./colab.sh nsys [args...]           timeline + stats, no counters needed
 #     ./colab.sh sass [gemm|FILE]         SASS -> reports/
+#     ./colab.sh dmon [SECONDS]           power / thermal throttling live
+#
+#   The ncu/ncu-all tables are not raw counter dumps. ncu_table.py adds two
+#   sections above the counters: `derived`, the quantities the post actually
+#   quotes (eta, achieved DRAM GB/s, L1 and L2 hit rates, sectors per request
+#   and sector efficiency, the occupancy limiter, tail-wave waste), and
+#   `checks`, those quantities adjudicated -- register spills, wave
+#   quantization, divergence, coalescing, bank conflicts, I-cache pressure,
+#   FFMA count against M^3, and which of the four budgets binds occupancy.
+#   A check reads `ok`, a loud failure word, or `n/a` when the profile lacks
+#   the metric it needs; it never passes by default. So a profile taken before
+#   a metric joined metrics.txt reports `n/a`, not a false pass -- reprofile.
+#
+#   Three things live outside that table on purpose:
+#     - the full stall histogram. metrics.txt carries the reasons this ladder
+#       argues about; `ncu-quick` runs --section WarpStateStats, which reports
+#       every reason at once, and is what to use when the subset does not add
+#       up to the issue-slot deficit.
+#     - which instruction is to blame. Every counter in the table is a
+#       kernel-wide total. `ncu-source` attributes stalls to source lines and
+#       SASS instructions, which is how you find the specific LDS or IMAD.
+#     - throttling. ncu cannot see it: a kernel slowed by the power cap has
+#       the same counters as a fast one and just takes longer. run/bench
+#       sample the driver's throttle reasons alongside the clock and say so in
+#       the [clock] block; `dmon` is the live view.
+#
+#   ncu's own default is --clock-control base, which drops the GPU to 585 MHz
+#   for the profiled launch and makes its durations incomparable to the
+#   cudaEvent timings above. Every ncu command here passes --clock-control none
+#   instead, which leaves whatever lock is in place alone. COLAB_LOCK_SM works
+#   on these commands exactly as it does on run/bench/solo -- the lock is set
+#   before ncu starts and released after -- so counters and wall-clock come
+#   from the same clock. Override the control mode with COLAB_NCU_CLOCK=base.
+#   ncu prints "Running with unmodified GPU clocks" regardless: that is it
+#   saying it is not managing the clock itself, not that the clock is unpinned.
+#
+#   The counters come from ONE launch, and it is the same launch a timed
+#   iteration would be: `gemm prof` runs the harness's warm-ups first and then
+#   the launch to profile, and ncu is passed --launch-skip <warm-ups>
+#   --launch-count 1 so it steps over them. The warm-up count is read out of
+#   harness.cuh (kWarmupLaunches), so it cannot drift from the timed path.
+#   Without the skip the profiled launch would be the first warm-up: same
+#   kernel, but cold caches and a clock still ramping.
+#   ncu-raw passes your arguments through verbatim and adds no skip of its own.
 #
 #   MISC
 #     ./colab.sh sh 'nvidia-smi'    arbitrary shell command on the runtime
@@ -57,6 +143,14 @@ REMOTE_DIR="${COLAB_REMOTE_DIR:-/content/gemm}"
 # `colab exec --timeout` is an *idle* limit: how long output may be silent.
 # The remote wrapper emits a heartbeat, so this only trips on a dead session.
 IDLE="${COLAB_TIMEOUT:-180}"
+# SM clock to pin before every timed run, in MHz. Empty = leave the clock to
+# the driver (boost, then sag). 900 is what a T4 holds through a 4096^3 GEMM
+# with cuBLAS in the ladder; see the CLOCKS block at the top for the numbers.
+LOCK_SM="${COLAB_LOCK_SM:-}"
+LOCK_DEFAULT=900
+# ncu clock control. "none" keeps whatever LOCK_SM set; "base" is ncu's own
+# default and pins the profiled launch to 585 MHz on a T4.
+NCU_CLOCK="${COLAB_NCU_CLOCK:-none}"
 
 HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPORTS="$HERE/reports"
@@ -176,29 +270,129 @@ find_tool() {
   return 1
 }'
 
-# Sample the SM clock while a benchmark runs, and print it next to the numbers
-# it produced.
+# Pin the SM clock if one was asked for, sample it while the benchmark runs,
+# and print what it actually did next to the numbers it produced.
 #
 # The T4 is a 70 W card: 585 MHz base, 1590 MHz boost. It will not hold boost
-# through a sustained GEMM, and Colab does not grant the permissions needed to
-# lock clocks (`nvidia-smi -lgc` fails there), so the clock is simply not a
-# constant across a run or across sessions. The GFLOP/s the harness prints are
-# whatever that varying clock delivered; the "boost" figure in its header is
-# the nominal peak, not what the chip ran at. Reporting both makes the gap
-# visible instead of silently folding it into the kernel comparison.
+# through a sustained GEMM, so unlocked, the clock is not a constant across a
+# run or across sessions and the GFLOP/s are whatever that varying clock
+# delivered. Locking it removes that variable -- when the runtime allows it.
 #
-# This is the coarse view: one median over the entire process, which includes
-# the idle stretches where the host is copying C back and verifying it, so it
-# reads lower than any individual kernel's clock. The per-row SM MHz column
-# the harness prints is the one to compare kernels with -- it samples only
-# inside each timed loop, and the cuBLAS reference gets its own figure there
-# rather than being lumped in with everything else.
+# Three things can happen to a lock request and only the last is a real lock:
+#   1. nvidia-smi refuses outright, because the Colab VM does not hand over the
+#      GPU's control plane. It exits nonzero and says so.
+#   2. nvidia-smi accepts it and nothing changes. rc is 0 and the command looks
+#      like it worked; the only tell is the clock read back afterwards.
+#   3. nvidia-smi accepts it, the driver honours it at idle, and then the 70 W
+#      cap undercuts it the moment the GEMM starts. Nothing at lock time can
+#      see this -- only the clocks sampled during the run can.
+# So the lock is verified twice: read back at idle here, and checked against
+# the samples in clock_report. Nothing downstream assumes it took.
+#
+# A lock set by `./colab.sh lock` is meant to outlive the command that set it,
+# and nothing in the driver reports back "there is a lock in effect" -- an idle
+# clock sitting high is a hint, not an answer. So the MHz is recorded in
+# $SM_LOCK_FILE on the runtime, and a run with no COLAB_LOCK_SM of its own
+# inherits it from there (and leaves it alone on the way out).
+clock_lock='
+clock_lock() {
+  LOCK_WANT=""
+  LOCK_INHERITED=""
+  if [ -z "${1:-}" ]; then
+    if [ -s "${SM_LOCK_FILE:-/tmp/.sm_lock}" ]; then
+      LOCK_WANT=$(cat "${SM_LOCK_FILE:-/tmp/.sm_lock}")
+      LOCK_INHERITED=1
+      echo "[lock] inheriting the session lock at $LOCK_WANT MHz"
+    fi
+    return 0
+  fi
+  nvidia-smi -pm 1 >/dev/null 2>&1 || true
+  local out
+  if ! out=$(nvidia-smi -lgc "$1,$1" 2>&1); then
+    echo "[lock] REFUSED by the runtime: $(echo "$out" | grep -v "^$" | head -2 | paste -sd" ")"
+    echo "[lock] continuing with the clock unlocked -- see the [clock] block below"
+    return 0
+  fi
+  LOCK_WANT="$1"
+  sleep 1
+  local got
+  got=$(nvidia-smi --query-gpu=clocks.current.sm --format=csv,noheader,nounits \
+        2>/dev/null | head -1 | tr -d " ")
+  # -lgc sets a floor as well as a ceiling, so an idle GPU that honours the
+  # lock reports the locked clock rather than its idle clock.
+  if [ "$got" = "$1" ]; then
+    echo "[lock] SM clock locked to $1 MHz (read back $got MHz at idle)"
+  else
+    echo "[lock] nvidia-smi accepted $1 MHz but the GPU reads $got MHz at idle;"
+    echo "[lock] the lock may not have taken -- the [clock] block below decides"
+  fi
+}
+
+# Releases only a lock this invocation set. A session lock from
+# `./colab.sh lock` is left standing; `./colab.sh unlock` is what clears that.
+clock_unlock() {
+  if [ -n "${LOCK_WANT:-}" ] && [ -z "${LOCK_INHERITED:-}" ]; then
+    if nvidia-smi -rgc >/dev/null 2>&1; then
+      echo "[lock] SM clock released"
+    else
+      echo "[lock] could not release the clock (nvidia-smi -rgc failed)"
+    fi
+  fi
+}
+'
+
+# The sampled view. This is the coarse one: a median over the entire process,
+# which includes the idle stretches where the host is copying C back and
+# verifying it, so it reads lower than any individual kernel's clock. The
+# per-row SM MHz column the harness prints is the one to compare kernels with
+# -- it samples only inside each timed loop, and the cuBLAS reference gets its
+# own figure there rather than being lumped in with everything else.
+#
+# When a lock was requested, this is also where it is adjudicated: the spread
+# of the samples is what proves the clock held, not nvidia-smi's exit code.
 clock_watch='
+# Throttle reasons are the one thing no profiler counter can see. A kernel
+# slowed down by the 70 W cap looks, in every metric ncu collects, exactly
+# like a kernel that is slow: same instruction counts, same stall mix, more
+# nanoseconds. Only the driver knows the clock was pulled, and only while it
+# is happening -- so it is sampled here, in the same loop as the clock.
+#
+# The fields were renamed clocks_event_reasons.* in newer drivers, with
+# clocks_throttle_reasons.* kept as an alias, and older drivers have only the
+# old name. Probe for a spelling that works and fall back to sampling without
+# them, rather than letting an unknown field kill the whole sampler.
+clock_fields() {
+  CLOCK_Q="clocks.current.sm,temperature.gpu,power.draw"
+  for r in clocks_throttle_reasons clocks_event_reasons; do
+    if nvidia-smi --format=csv,noheader \
+         --query-gpu="$r.sw_power_cap,$r.hw_slowdown,$r.sw_thermal_slowdown" \
+         >/dev/null 2>&1; then
+      CLOCK_Q="$CLOCK_Q,$r.sw_power_cap,$r.hw_slowdown,$r.sw_thermal_slowdown"
+      return 0
+    fi
+  done
+  echo "[clock] driver exposes no throttle-reason fields; sampling clock only"
+}
+
 clock_start() {
   rm -f clocks.csv
-  nvidia-smi --query-gpu=clocks.current.sm,temperature.gpu,power.draw \
+  clock_fields
+  nvidia-smi --query-gpu="$CLOCK_Q" \
     --format=csv,noheader,nounits -lms 250 > clocks.csv 2>/dev/null &
   CLOCK_PID=$!
+}
+
+# Columns 4-6, when present, are sw_power_cap / hw_slowdown /
+# sw_thermal_slowdown, each "Active" or "Not Active" per sample. Matching has
+# to be on the whole field -- "Not Active" contains "Active" as a substring,
+# so a grep for it reports every sample as throttled.
+clock_throttle() {
+  [ "$(head -1 clocks.csv | awk -F, "{print NF}")" -ge 6 ] || return 1
+  awk -F, "function t(s) { gsub(/^ +| +\$/, \"\", s); return s }
+    { if (t(\$4) == \"Active\") p++
+      if (t(\$5) == \"Active\") h++
+      if (t(\$6) == \"Active\") c++ }
+    END { printf \"%d %d %d\", p + 0, h + 0, c + 0 }" clocks.csv
 }
 
 clock_report() {
@@ -208,6 +402,9 @@ clock_report() {
   fi
   if [ ! -s clocks.csv ]; then
     echo "[clock] sampling unavailable on this runtime"
+    if [ -n "${LOCK_WANT:-}" ]; then
+      echo "[clock] so the $LOCK_WANT MHz lock could not be verified under load"
+    fi
     return 0
   fi
   cut -d, -f1 clocks.csv | tr -d " " | sort -n > clocks.sm
@@ -220,8 +417,44 @@ clock_report() {
   rm -f clocks.sm
   echo
   echo "[clock] SM $med MHz median over $n samples (min $lo, max $hi)"
-  echo "[clock] peak ${tmax}C, ${pmax}W -- clocks are NOT locked on Colab, so the"
-  echo "[clock] GFLOP/s above are at ~$med MHz, not at the nominal boost clock."
+  echo "[clock] peak ${tmax}C, ${pmax}W"
+  if thr=$(clock_throttle); then
+    set -- $thr
+    if [ "$1" -eq 0 ] && [ "$2" -eq 0 ] && [ "$3" -eq 0 ]; then
+      echo "[clock] throttle: none -- no power-cap, hw-slowdown or thermal"
+      echo "[clock] sample in the whole run, so the clock above is the clock"
+      echo "[clock] the kernels asked for"
+    else
+      echo "[clock] THROTTLED: power cap active in $1/$n samples,"
+      echo "[clock] hw slowdown $2/$n, thermal $3/$n. ncu cannot see this --"
+      echo "[clock] a throttled kernel has the same counters as a fast one and"
+      echo "[clock] simply takes longer, so any GFLOP/s above is a measurement"
+      echo "[clock] of the power cap as much as of the kernel. Lower the lock"
+      echo "[clock] until this reads none."
+    fi
+  fi
+  if [ -n "${LOCK_WANT:-}" ]; then
+    # 2% of the requested clock, floored at one 15 MHz step: the driver rounds
+    # a lock to a supported clock, so an exact match is not the right test.
+    tol=$((LOCK_WANT / 50))
+    if [ "$tol" -lt 15 ]; then tol=15; fi
+    if [ $((LOCK_WANT - lo)) -le "$tol" ] && [ $((hi - LOCK_WANT)) -le "$tol" ]; then
+      echo "[clock] lock HELD at $LOCK_WANT MHz for the whole run (+/- $tol MHz),"
+      echo "[clock] so every row above ran at one clock and the GFLOP/s compare"
+      echo "[clock] directly. Quote $LOCK_WANT MHz next to any number you publish."
+    else
+      echo "[clock] lock NOT HELD: asked for $LOCK_WANT MHz, saw $lo..$hi MHz."
+      echo "[clock] Either the runtime ignored it or the power cap undercut it."
+      echo "[clock] The SM MHz column above says which: if the peak W printed"
+      echo "[clock] here is at the cap and only the densest rows (cuBLAS first)"
+      echo "[clock] sit below $LOCK_WANT, it is the cap. Retry at 900, which is"
+      echo "[clock] measured to hold the whole ladder on a T4 at 4096^3."
+    fi
+  else
+    echo "[clock] clocks were NOT locked, so the GFLOP/s above are at ~$med MHz,"
+    echo "[clock] not at the nominal boost clock. Compare rows on TF/GHz, or pin"
+    echo "[clock] the clock with COLAB_LOCK_SM=900 ./colab.sh ..."
+  fi
 }
 '
 
@@ -236,11 +469,24 @@ kernel_names() {
     sed -n 's/.*REGISTER_KERNEL([^,]*, *"\([^"]*\)".*/\1/p'
 }
 
-# ncu needs a process with exactly one launch, which is what `gemm prof` is for.
+# ncu needs a process whose launches are all the kernel under test, which is
+# what `gemm prof` is for.
 prof_cmd() {
   local kernel="${1:?usage: ./colab.sh <ncu-cmd> KERNEL [SIZE]}"
   local size="${2:-4096}"
   printf './gemm prof %s %s' "$kernel" "$size"
+}
+
+# `gemm prof` warms up before the launch worth profiling, exactly as the timed
+# path does, so the counters come from a launch in the same state as one of the
+# timed iterations rather than from a cold-cache first launch. ncu has to skip
+# those warm-ups to land on it. The count lives in harness.cuh and is read back
+# from there, so changing it in one place changes it everywhere.
+ncu_select() {
+  local n
+  n="$(sed -n 's/^inline constexpr int kWarmupLaunches = \([0-9]\+\);.*/\1/p' \
+       "$HERE/harness.cuh" | head -1)"
+  printf -- '--launch-skip %s --launch-count 1' "${n:-3}"
 }
 
 fetch() {  # fetch REMOTE_BASENAME -> reports/
@@ -301,54 +547,108 @@ case "${1:-}" in
   run)
     shift
     do_build gemm
-    remote "$clock_watch
+    remote "SM_LOCK_FILE=$REMOTE_DIR/.sm_lock
+      $clock_lock$clock_watch
       cd $REMOTE_DIR || exit 1
+      clock_lock '$LOCK_SM'
       clock_start
       ./gemm ${*:-all 4096 20}; rc=\$?
       clock_report
+      clock_unlock
       exit \$rc"
     ;;
 
   bench)
     do_build gemm
     size="${2:-4096}"; iters="${3:-20}"
-    remote "$clock_watch
+    remote "SM_LOCK_FILE=$REMOTE_DIR/.sm_lock
+      $clock_lock$clock_watch
       cd $REMOTE_DIR || exit 1
+      # Redirected, not piped: a pipeline would run clock_lock in a subshell
+      # and LOCK_WANT would never reach clock_report.
+      clock_lock '$LOCK_SM' > gemm.$size.txt 2>&1; cat gemm.$size.txt
       clock_start
-      ./gemm all $size $iters 2>&1 | tee gemm.$size.txt; rc=\${PIPESTATUS[0]}
+      ./gemm all $size $iters 2>&1 | tee -a gemm.$size.txt; rc=\${PIPESTATUS[0]}
       clock_report | tee -a gemm.$size.txt
+      clock_unlock
       exit \$rc"
+    # Archive under a unique name as well as the convenience one. Two benches
+    # at different locks are the whole point of the lock workflow, and the
+    # remote filenames depend only on $size -- without this the second run
+    # silently overwrites the first, in reports/ as well as on the runtime.
+    # The lock a report was taken at is its first line, so a timestamp is
+    # enough to tell two runs apart.
     fetch "gemm.$size.txt" || true
     fetch "clocks.csv" || true
+    stamp="$(date +%Y%m%d-%H%M%S)"
+    for f in "gemm.$size.txt:gemm.$size.$stamp.txt" "clocks.csv:clocks.$stamp.csv"; do
+      [ -f "$REPORTS/${f%%:*}" ] && cp "$REPORTS/${f%%:*}" "$REPORTS/${f##*:}" &&
+        echo "   archived -> reports/${f##*:}"
+    done
     ;;
 
   solo)
     file="${2:?usage: ./colab.sh solo <kernel-file, e.g. 02_regtile> [args...]}"
     shift 2
     do_build "bin/$file"
-    remote "$clock_watch
+    remote "SM_LOCK_FILE=$REMOTE_DIR/.sm_lock
+      $clock_lock$clock_watch
       cd $REMOTE_DIR || exit 1
+      clock_lock '$LOCK_SM'
       clock_start
       ./bin/$file ${*:-all 4096 20}; rc=\$?
       clock_report
+      clock_unlock
       exit \$rc"
     ;;
 
   naive)
     do_build naive
-    remote "$clock_watch
+    remote "SM_LOCK_FILE=$REMOTE_DIR/.sm_lock
+      $clock_lock$clock_watch
       cd $REMOTE_DIR || exit 1
+      clock_lock '$LOCK_SM'
       clock_start
       ./naive; rc=\$?
       clock_report
+      clock_unlock
       exit \$rc"
     ;;
 
   clocks)
     remote "nvidia-smi --query-gpu=name,clocks.current.sm,clocks.max.sm,temperature.gpu,power.draw,power.limit --format=csv
       echo
+      if [ -s $REMOTE_DIR/.sm_lock ]; then
+        echo \"session lock: \$(cat $REMOTE_DIR/.sm_lock) MHz (./colab.sh unlock to clear)\"
+      else
+        echo 'session lock: none'
+      fi
+      echo
       echo 'supported SM clocks:'
       nvidia-smi --query-supported-clocks=gr --format=csv,noheader 2>&1 | paste -sd' '"
+    ;;
+
+  # Pin the clock for the rest of the session. Runs are free to set their own
+  # with COLAB_LOCK_SM; one set here is what they fall back to.
+  lock)
+    want="${2:-${LOCK_SM:-$LOCK_DEFAULT}}"
+    remote "SM_LOCK_FILE=$REMOTE_DIR/.sm_lock
+      $clock_lock
+      mkdir -p $REMOTE_DIR
+      clock_lock '$want'
+      if [ -n \"\$LOCK_WANT\" ]; then
+        echo \"\$LOCK_WANT\" > $REMOTE_DIR/.sm_lock
+        echo '[lock] recorded as the session lock; runs will report whether it held'
+      else
+        rm -f $REMOTE_DIR/.sm_lock
+        exit 1
+      fi"
+    ;;
+
+  unlock)
+    remote "rm -f $REMOTE_DIR/.sm_lock
+      if nvidia-smi -rgc; then echo '[lock] clock handed back to the driver'; fi
+      nvidia-smi --query-gpu=clocks.current.sm --format=csv"
     ;;
 
   nsight-install)
@@ -368,33 +668,202 @@ case "${1:-}" in
   ncu)
     kernel="${2:?usage: ./colab.sh ncu KERNEL [SIZE]}"
     do_build gemm
-    remote "$find_tool
+    remote "SM_LOCK_FILE=$REMOTE_DIR/.sm_lock
+      $find_tool
+      $clock_lock
       NCU=\$(find_tool ncu) || { echo 'ncu not found; run ./colab.sh nsight-install'; exit 127; }
-      cd $REMOTE_DIR && \$NCU --target-processes all --clock-control none \
-        --launch-count 1 --metrics '$(metric_list)' --csv \
+      cd $REMOTE_DIR || exit 1
+      clock_lock '$LOCK_SM'
+      \$NCU --target-processes all --clock-control $NCU_CLOCK \
+        $(ncu_select) --metrics '$(metric_list)' --csv \
         $(prof_cmd "$kernel" "${3:-}") > $kernel.ncu.csv 2> $kernel.ncu.err
-      rc=\$?; tail -20 $kernel.ncu.err; head -3 $kernel.ncu.csv; exit \$rc"
+      rc=\$?; tail -20 $kernel.ncu.err; head -3 $kernel.ncu.csv
+      clock_unlock
+      exit \$rc"
     fetch "$kernel.ncu.csv"
+    # ncu's own CSV is one row per metric with eleven columns of launch
+    # identification repeated on every line. Pivot it into a column of values
+    # the moment it lands, so the readable form is never a step someone forgets.
+    "$HERE/ncu_table.py" "$REPORTS/$kernel.ncu.csv" > "$REPORTS/$kernel.table.csv" &&
+      echo "-> reports/$kernel.table.csv"
     ;;
 
   ncu-all)
     size="${2:-4096}"
+    done_k=()
     for k in $(kernel_names); do
       echo "=== ncu $k @ $size ==="
-      "$0" ncu "$k" "$size" || echo "  ($k failed, continuing)"
+      if "$0" ncu "$k" "$size"; then done_k+=("$k"); else
+        echo "  ($k failed, continuing)"
+      fi
     done
+    [ ${#done_k[@]} -gt 0 ] && "$0" ncu-table "${done_k[@]}" >/dev/null
+    ;;
+
+  # Pivot one or more profiles into a single table, one column per kernel:
+  #   ./colab.sh ncu-table                     every reports/*.ncu.csv
+  #   ./colab.sh ncu-table naive naive_8x32    those two, in that order
+  # Reads only what is already in reports/, so it needs no runtime.
+  ncu-table)
+    shift
+    files=()
+    if [ $# -eq 0 ]; then
+      for f in "$REPORTS"/*.ncu.csv; do [ -f "$f" ] && files+=("$f"); done
+    else
+      for k in "$@"; do
+        [ -f "$REPORTS/$k.ncu.csv" ] ||
+          die "no profile for '$k'; run ./colab.sh ncu $k first"
+        files+=("$REPORTS/$k.ncu.csv")
+      done
+    fi
+    [ ${#files[@]} -gt 0 ] || die "no reports/*.ncu.csv to tabulate"
+    "$HERE/ncu_table.py" "${files[@]}" | tee "$REPORTS/ncu-table.csv"
+    echo "-> reports/ncu-table.csv" >&2
+    ;;
+
+  # Validate metrics.txt by actually collecting it, at a size small enough to
+  # be quick. Metric names are not portable across architectures, so a list
+  # that works on a T4 can be wrong the first time it meets an sm_90 session.
+  #
+  # Collection is the only authoritative test, for two reasons:
+  #
+  #   1. ncu does NOT fail on a bad metric name. It exits 0 and reports the
+  #      metric with the value "n/a", so a typo is silent -- no error, no
+  #      nonzero exit, just a column of holes in the table that reads exactly
+  #      like a metric the kernel legitimately did not exercise.
+  #   2. `ncu --query-metrics` does not list every collectable metric. The
+  #      whole launch__* family and sm__maximum_warps_per_active_cycle_pct are
+  #      absent from it on a T4 and collect perfectly well, so checking names
+  #      against that list reports eleven false failures.
+  #
+  # So: collect, then look for "n/a". That also exercises the rollup and
+  # submetric suffixes, which a name-list check cannot see at all.
+  ncu-check)
+    kernel="${2:-reg_block_tiling}"
+    size="${3:-1024}"
+    do_build gemm
+    remote "$find_tool
+      NCU=\$(find_tool ncu) || { echo 'ncu not found; run ./colab.sh nsight-install'; exit 127; }
+      cd $REMOTE_DIR || exit 1
+      \$NCU --target-processes all --clock-control $NCU_CLOCK \
+        $(ncu_select) --metrics '$(metric_list)' --csv \
+        $(prof_cmd "$kernel" "$size") > ncu-check.csv 2> ncu-check.err
+      rc=\$?; [ \$rc -eq 0 ] || tail -20 ncu-check.err
+      exit \$rc"
+    fetch "ncu-check.csv"
+    python3 - "$REPORTS/ncu-check.csv" "$HERE/metrics.txt" <<'PY'
+import csv, re, sys
+
+prof, wanted = sys.argv[1], sys.argv[2]
+rows, header = [], None
+with open(prof, newline="") as f:
+    for row in csv.reader(f):
+        if not row:
+            continue
+        if header is None:
+            if row[0] == "ID":
+                header = row
+            continue
+        rows.append(row)
+if header is None:
+    sys.exit(f"{prof}: no ncu CSV header (did the profile fail?)")
+
+mi, vi = header.index("Metric Name"), header.index("Metric Value")
+got = {r[mi]: r[vi] for r in rows}
+
+with open(wanted) as f:
+    ask = [ln.strip() for ln in f
+           if ln.strip() and not ln.lstrip().startswith("#")]
+
+bad = []
+for m in ask:
+    if m not in got:
+        bad.append((m, "dropped -- ncu returned no row for it"))
+    elif got[m].strip().lower() in ("n/a", "", "nan"):
+        bad.append((m, "n/a -- not collectable on this device"))
+
+for m, why in bad:
+    print(f"  {m}\n      {why}")
+if bad:
+    print(f"\n{len(bad)} of {len(ask)} metrics in metrics.txt are unusable here.")
+    print("ncu --query-metrics-mode suffix --metrics <base> lists valid rollups.")
+    sys.exit(1)
+print(f"all {len(ask)} metrics in metrics.txt collect on this device")
+PY
     ;;
 
   ncu-quick)
     kernel="${2:?usage: ./colab.sh ncu-quick KERNEL [SIZE]}"
     do_build gemm
-    remote "$find_tool
+    remote "SM_LOCK_FILE=$REMOTE_DIR/.sm_lock
+      $find_tool
+      $clock_lock
       NCU=\$(find_tool ncu) || { echo 'ncu not found; run ./colab.sh nsight-install'; exit 127; }
-      cd $REMOTE_DIR && \$NCU --target-processes all --clock-control none \
-        --launch-count 1 --set detailed \
+      cd $REMOTE_DIR || exit 1
+      clock_lock '$LOCK_SM'
+      \$NCU --target-processes all --clock-control $NCU_CLOCK \
+        $(ncu_select) --set detailed \
         --section SpeedOfLight --section WarpStateStats \
         --section SchedulerStats --section Occupancy --section MemoryWorkloadAnalysis \
-        $(prof_cmd "$kernel" "${3:-}") 2>&1"
+        $(prof_cmd "$kernel" "${3:-}") 2>&1; rc=\$?
+      clock_unlock
+      exit \$rc"
+    ;;
+
+  # Per-source-line and per-SASS-instruction stall sampling. Every metric the
+  # table reports is a kernel-wide total: it says 17% of warp-cycles went to
+  # short_scoreboard, not *which* LDS caused them. SourceCounters is the
+  # section that attributes stalls back to instructions, and -lineinfo (set in
+  # the Makefile's CFLAGS) is what carries the mapping from SASS to .cu lines.
+  #
+  # Two steps: collect into a .ncu-rep, then re-open it with --page source to
+  # get the per-line table as CSV. The .ncu-rep is fetched either way -- the
+  # GUI's source/SASS side-by-side is better than the CSV, and the CSV export
+  # is the part most likely to differ across ncu versions.
+  ncu-source)
+    kernel="${2:?usage: ./colab.sh ncu-source KERNEL [SIZE]}"
+    size="${3:-2048}"
+    do_build gemm
+    remote "SM_LOCK_FILE=$REMOTE_DIR/.sm_lock
+      $find_tool
+      $clock_lock
+      NCU=\$(find_tool ncu) || { echo 'ncu not found; run ./colab.sh nsight-install'; exit 127; }
+      cd $REMOTE_DIR || exit 1
+      clock_lock '$LOCK_SM'
+      \$NCU --target-processes all --clock-control $NCU_CLOCK \
+        $(ncu_select) --section SourceCounters --import-source yes \
+        -f -o $kernel.source $(prof_cmd "$kernel" "$size") 2>&1 | tail -15
+      rc=\${PIPESTATUS[0]}
+      if [ \$rc -eq 0 ]; then
+        \$NCU --import $kernel.source.ncu-rep --page source --csv \
+          > $kernel.source.csv 2> $kernel.source.err ||
+          { echo '[source] --page source export failed; use the GUI on the .ncu-rep:'
+            tail -3 $kernel.source.err; rm -f $kernel.source.csv; }
+      fi
+      clock_unlock
+      exit \$rc"
+    fetch "$kernel.source.ncu-rep" || true
+    fetch "$kernel.source.csv" || true
+    echo "sort by stall samples, or open the report in the GUI:"
+    echo "  ncu-ui reports/$kernel.source.ncu-rep"
+    ;;
+
+  # Power and thermal throttling, which ncu cannot report at all: a throttled
+  # kernel has the same counters as an unthrottled one and simply takes
+  # longer. `-s pucvm` selects power/temp, utilization, clocks, violations and
+  # memory. The columns that matter on a T4, verified against a live session:
+  #   pwr    watts against the 70 W cap
+  #   pclk   the SM clock those watts bought
+  #   pviol  % of the sample interval clocked down by the power cap
+  #   tviol  thermal violation, boolean
+  # Any nonzero pviol means the GFLOP/s measured alongside it are partly a
+  # measurement of the power cap.
+  dmon)
+    secs="${2:-20}"
+    remote "echo 'sampling for ${secs}s -- run a benchmark in another terminal'
+      echo '(watch pviol/tviol: nonzero = throttled. pwr vs the cap and a'
+      echo ' steady pclk are the corroborating columns)'
+      nvidia-smi dmon -s pucvm -d 1 -c $secs"
     ;;
 
   ncu-rep)
@@ -403,11 +872,17 @@ case "${1:-}" in
     # tens of minutes. Pass a size explicitly if you want 4096.
     size="${3:-2048}"
     do_build gemm
-    remote "$find_tool
+    remote "SM_LOCK_FILE=$REMOTE_DIR/.sm_lock
+      $find_tool
+      $clock_lock
       NCU=\$(find_tool ncu) || { echo 'ncu not found; run ./colab.sh nsight-install'; exit 127; }
-      cd $REMOTE_DIR && \$NCU --target-processes all --clock-control none \
-        --launch-count 1 --set full --import-source yes -f -o $kernel \
-        $(prof_cmd "$kernel" "$size") 2>&1 | tail -20"
+      cd $REMOTE_DIR || exit 1
+      clock_lock '$LOCK_SM'
+      \$NCU --target-processes all --clock-control $NCU_CLOCK \
+        $(ncu_select) --set full --import-source yes -f -o $kernel \
+        $(prof_cmd "$kernel" "$size") 2>&1 | tail -20; rc=\${PIPESTATUS[0]}
+      clock_unlock
+      exit \$rc"
     fetch "$kernel.ncu-rep"
     echo "open with the Nsight Compute GUI: ncu-ui reports/$kernel.ncu-rep"
     ;;
@@ -421,9 +896,15 @@ case "${1:-}" in
     if [ "${1:-}" != "--" ] && [ -n "${1:-}" ]; then size="$1"; shift; fi
     if [ "${1:-}" = "--" ]; then shift; fi
     do_build gemm
-    remote "$find_tool
+    remote "SM_LOCK_FILE=$REMOTE_DIR/.sm_lock
+      $find_tool
+      $clock_lock
       NCU=\$(find_tool ncu) || { echo 'ncu not found; run ./colab.sh nsight-install'; exit 127; }
-      cd $REMOTE_DIR && \$NCU $* $(prof_cmd "$kernel" "$size") 2>&1"
+      cd $REMOTE_DIR || exit 1
+      clock_lock '$LOCK_SM'
+      \$NCU $* $(prof_cmd "$kernel" "$size") 2>&1; rc=\$?
+      clock_unlock
+      exit \$rc"
     ;;
 
   nsys)

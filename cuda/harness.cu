@@ -4,19 +4,19 @@
 //   ./gemm all 4096 20          every kernel, size 4096, 20 timed iterations
 //   ./gemm regtile 4096 20      one kernel by name
 //   ./gemm list                 print the ladder
-//   ./gemm prof regtile 4096    profiling mode: ONE launch of ONE kernel
+//   ./gemm prof regtile 4096    profiling mode: warm-ups + ONE profiled launch
 //
 // This file is linked into `gemm` (which also links every kernels/*.cu, so the
 // registry holds the whole ladder) and into each solo binary `bin/<kernel>`
 // (which links exactly one kernel, so the registry holds one entry and the
 // kernel name can be omitted everywhere).
 //
-// `prof` exists because the normal path runs the cuBLAS reference, its two
+// `prof` exists because the normal path runs the cuBLAS reference, its
 // warm-ups, and its timed loop *before* the ladder kernel ever launches, so
-// `ncu --launch-skip N` lands on a cuBLAS kernel rather than ours. In `prof`
-// mode no cuBLAS handle is created and no warm-up or verification runs, so the
-// profiled process contains exactly one kernel launch and `ncu` needs no
-// skipping or name filtering at all.
+// counting launches to reach the kernel you want is hopeless. In `prof` mode
+// no cuBLAS handle is created and nothing is verified: the process runs
+// kWarmupLaunches warm-ups of the one kernel and then the launch to profile,
+// so ncu needs no name filter and skips a fixed, known number of launches.
 #include <cublas_v2.h>
 #include <dlfcn.h>
 
@@ -126,15 +126,21 @@ static bool verify(const std::vector<float>& got, const std::vector<float>& ref,
 // ---------------------------------------------------------------------------
 // SM clock sampling.
 //
-// Clocks are not locked on a Colab T4 (`nvidia-smi -lgc` is not permitted
-// there), so every row of the table was produced at whatever frequency the
-// chip happened to be running at. A single clock figure for the whole process
-// cannot express that: cuBLAS runs first, off a cold idle GPU and on boost
-// clocks, and the ladder below it runs after minutes of sustained GEMM with
-// the clocks sagged -- and cuBLAS is the row every other row is divided by.
-// Sampling the clock inside each timed region separately, the cuBLAS
-// reference included, keeps that difference visible rather than silently
-// folding it into the comparison.
+// Unless something outside this process pinned the clock (`colab.sh lock`,
+// or `nvidia-smi -lgc` where the runtime permits it), every row of the table
+// was produced at whatever frequency the chip happened to be running at. A
+// single clock figure for the whole process cannot express that: cuBLAS runs
+// first, off a cold idle GPU and on boost clocks, and the ladder below it runs
+// after minutes of sustained GEMM with the clocks sagged -- and cuBLAS is the
+// row every other row is divided by. Sampling the clock inside each timed
+// region separately, the cuBLAS reference included, keeps that difference
+// visible rather than silently folding it into the comparison.
+//
+// This column is also how a lock gets audited. A 70 W T4 will accept a lock it
+// cannot hold: the driver takes the request, the power cap undercuts it once
+// the GEMM starts, and nothing says so. Identical SM MHz down the column is
+// the evidence that the lock held; a spread means it did not, whatever
+// nvidia-smi reported at the time.
 //
 // NVML is dlopen'd rather than linked. libnvidia-ml.so.1 ships with the
 // driver, not with the CUDA toolkit, so linking it would make the build
@@ -240,8 +246,11 @@ class Sampler {
 }  // namespace clockmon
 
 // ---------------------------------------------------------------------------
-// Timing. Warm-up launches are excluded so the clocks have settled and the
-// instruction cache is warm.
+// Timing. kWarmupLaunches launches run first and are not measured: they are
+// issued and synced before the start event is recorded, so the clocks have
+// settled and the instruction cache is warm by the time the timed region
+// opens, and no warm-up can land inside it. Only the `iters` launches between
+// the two events are timed, and the reported ms is their average.
 // ---------------------------------------------------------------------------
 struct Timing {
   float ms;
@@ -255,7 +264,7 @@ struct Timing {
 template <typename Launch>
 static Timing time_launch(Launch&& launch, int M, int N, int K, const float* A,
                           const float* B, float* C, int iters) {
-  for (int i = 0; i < 2; i++) launch(M, N, K, A, B, C);
+  for (int i = 0; i < kWarmupLaunches; i++) launch(M, N, K, A, B, C);
   CUDA_CHECK(cudaDeviceSynchronize());
 
   cudaEvent_t start, stop;
@@ -290,9 +299,10 @@ static const char* clock_str(const clockmon::Sample& s) {
 }
 
 // Throughput divided by the clock that produced it: the clock-independent
-// twin of the TFLOP/s column. Since the clocks cannot be locked on Colab,
-// this is the column to read when comparing two rows that ran at different
-// frequencies. "-" when NVML gave us no clock to divide by.
+// twin of the TFLOP/s column: the column to read when comparing two rows that
+// ran at different frequencies, which is every run where the clock was not
+// pinned, and every run where a pin was requested and the power cap undercut
+// it. "-" when NVML gave us no clock to divide by.
 static const char* per_ghz_str(double tflops, const clockmon::Sample& s) {
   static char buf[16];
   if (!s.ok() || !s.median) return "-";
@@ -301,8 +311,11 @@ static const char* per_ghz_str(double tflops, const clockmon::Sample& s) {
 }
 
 // ---------------------------------------------------------------------------
-// Profiling mode: allocate, launch the named kernel once, exit. The only
-// kernel launch in the whole process is the one being profiled.
+// Profiling mode: allocate, run the same kWarmupLaunches warm-ups the timed
+// path runs, launch once more, exit. The only kernel in the process is the one
+// being profiled, so ncu needs no name filter -- but it does need to skip the
+// warm-ups to land on the last launch, which is the one in the same state as a
+// timed iteration. colab.sh passes `--launch-skip` for exactly that reason.
 // ---------------------------------------------------------------------------
 static int profile_one(const Kernel& k, int M) {
   if (!size_ok(k, M)) {
@@ -320,6 +333,10 @@ static int profile_one(const Kernel& k, int M) {
   CUDA_CHECK(cudaMemset(dA, 0x3f, size_t(M) * K * sizeof(float)));
   CUDA_CHECK(cudaMemset(dB, 0x3f, size_t(K) * N * sizeof(float)));
 
+  // Warm-ups first, then the launch to profile, so the counters are not taken
+  // on a cold instruction cache or a clock still ramping.
+  for (int i = 0; i < kWarmupLaunches; i++) k.launch(M, N, K, dA, dB, dC);
+  CUDA_CHECK(cudaDeviceSynchronize());
   k.launch(M, N, K, dA, dB, dC);
   CUDA_CHECK(cudaDeviceSynchronize());
   CUDA_CHECK(cudaGetLastError());
@@ -327,7 +344,9 @@ static int profile_one(const Kernel& k, int M) {
   CUDA_CHECK(cudaFree(dA));
   CUDA_CHECK(cudaFree(dB));
   CUDA_CHECK(cudaFree(dC));
-  printf("profiled %s at %d^3 (1 launch)\n", k.name, M);
+  printf("profiled %s at %d^3 (%d warm-up launches, then launch %d -- "
+         "profile it with --launch-skip %d --launch-count 1)\n",
+         k.name, M, kWarmupLaunches, kWarmupLaunches + 1, kWarmupLaunches);
   return 0;
 }
 
@@ -389,7 +408,9 @@ int main(int argc, char** argv) {
     clockKHz = 0;
   printf("GPU: %s  (sm_%d%d, %d SMs, %.2f GHz boost)\n", prop.name, prop.major,
          prop.minor, prop.multiProcessorCount, clockKHz / 1e6);
-  printf("Problem: %d x %d x %d, %d timed iterations\n\n", M, N, K, iters);
+  printf("Problem: %d x %d x %d, %d warm-up + %d timed iterations "
+         "(reported ms is the mean of the timed ones)\n\n",
+         M, N, K, kWarmupLaunches, iters);
 
   // Per-row SM clock. The boost figure above is the nominal peak; the SM MHz
   // column is what each row actually ran at.

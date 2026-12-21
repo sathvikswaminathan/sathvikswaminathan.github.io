@@ -10,7 +10,7 @@
 // cheap but leaves the inner loop reading a column of As with stride BK -- 8
 // scalar LDS per k step instead of 2 vector ones. That is the cost the A
 // Transpose section measures and removes.
-#include "../harness.cuh
+#include "../harness.cuh"
 
 namespace reg_block_tiling {
 

@@ -870,7 +870,18 @@ These addresses are `512` floats apart, a multiple of `32`, so they fall in the 
 > - What you got wrong along the way, in one or two sentences.
 > - Lead-in to the next post: tensor cores on the T4.
 
-## CUDA Kernels
+## Kernel Evaluation
+
+We evaluate each kernel by adding the optimizations described above one at a time and measuring how much each one improves throughput. Run on Google Collab T4 free tier.
+
+### Benchmarking Methodology
+
+- The T4 is a passively cooled 70 W card, and GPU Boost adjusts the SM clock to stay within its power and thermal limits. Dense kernels like cuBLAS settle at ~930 MHz, while lighter ones boost higher. To keep the comparison (`TFLOP/s`) fair, we lock all kernels at 900 MHz.
+
+- Each kernel gets 3 warm-up launches before timing, so we measure it in steady state. The score is averaged across 20 iterations. Profiled runs with NCU launch 3 warm up runs and the nsight metrics for the next run are reported.
+
+- Kernels are compiled with nvcc -O3 
+
 
 ### Inner Product
 
@@ -900,31 +911,27 @@ A warp consists of 32 consecutive linear thread IDs, computed as:
 
 If `blockDim.x` is 32, every thread in a warp has the same `threadIdx.y`. The whole warp then reads the same element of `A`, and a single load is broadcast to all 32 threads. If `blockDim.x` is less than 32, a warp spans several rows of `A`, which sit 16 KB apart and so land in different cache lines. The L1 has to look each one up separately, and as the profiling below shows, it is that extra work inside the L1 — not extra DRAM traffic — that lowers throughput.
 
-Below is the performance for each block shape (`blockDim.x` × `blockDim.y`), averaged over 20 iterations of a 4096 × 4096 × 4096 SGEMM. Colab does not lock GPU clocks, so I also report the median SM clock sampled during each run:
+Below is the performance for each block shape (`blockDim.x` × `blockDim.y`), averaged over 20 iterations of a 4096 × 4096 × 4096 SGEMM, with the SM clock locked at 900 MHz so every row is measured at the same clock:
 
-| Block shape | Time (ms) | TFLOP/s | Median SM clock | TFLOP/s per GHz |
-|---|---|---|---|---|
-| 8 × 32  | 400.92 | 0.34 | 1350 MHz | 0.25 |
-| 16 × 16 | 318.58 | 0.43 | 1110 MHz | 0.39 |
-| 32 × 8  | 286.98 | 0.48 | 975 MHz  | 0.49 |
+| Block shape | Time (ms) | TFLOP/s |
+|---|---|---|
+| 8 × 32  | 603.76 | 0.23 |
+| 16 × 16 | 384.71 | 0.36 |
+| 32 × 8  | 306.72 | 0.45 |
 
-The trend holds even though the clocks work against it: the 32 × 8 block is the fastest despite running at the lowest SM clock, about 28% below the 8 × 32 run. The last column divides each row's throughput by the clock that produced it, which is the comparison the raw TFLOP/s understates — per unit of clock, 32 × 8 does almost twice the work of 8 × 32. 
+**Nsight Compute Analysis**
 
-> The T4 is a passively cooled 70 W card, and GPU Boost keeps adjusting the SM clock to stay within its power and thermal limits. Colab doesn't allow locking clocks, so the clock changes from run to run.
+Across the three block shapes (32×8, 16×16, 8×32), `l1tex__throughput.avg.pct_of_peak_sustained_elapsed` rises from 77.8% to 92.98% to 98.76% as performance drops, indicating that the L1 data pipe is saturating and is the bottleneck. `smsp__warp_issue_stalled_lg_throttle_per_warp_active.pct` confirms this: it climbs from 70.83% to 76.97% to 86.66%, showing that warps increasingly stall because the global load queue into L1 is full.
 
-#### Why: profiling with Nsight Compute
-
-The L1 serves a request one 128-byte cache line at a time, and each line costs one **wavefront** through its data pipe. Rows of `A` are 16 KB apart, so every extra row a warp spans adds a line:
+To see why, we compute wavefronts per request as `l1tex__data_pipe_lsu_wavefronts.sum` / `l1tex__t_requests_pipe_lsu_mem_global_op_ld.sum`:
 
 | Shape | Lines for `A` + `B` | Wavefronts per request | L1 throughput |
 |---|---|---|---|
-| 32 × 8  | 1 + 1 = 2 | 1.00 | 77.0% |
-| 16 × 16 | 2 + 1 = 3 | 1.50 | 91.4% |
-| 8 × 32  | 4 + 1 = 5 | 2.50 | 98.7% |
+| 32 × 8  | 1 + 1 = 2 | 1.00 | 77.8% |
+| 16 × 16 | 2 + 1 = 3 | 1.50 | 93.0% |
+| 8 × 32  | 4 + 1 = 5 | 2.50 | 98.8% |
 
-Wavefronts per request is `l1tex__data_pipe_lsu_wavefronts.sum` / `l1tex__t_requests_pipe_lsu_mem_global_op_ld.sum`, and L1 throughput is `l1tex__throughput.avg.pct_of_peak_sustained_elapsed`.
-
-As the L1 saturates, warps stall waiting for room to issue their next load (`lg_throttle`: 70% → 76% → 86%). With `blockDim.x = 32`, a warp's `A` load is a single broadcast address, which costs one wavefront. 
+16×16 and 8×32 need more wavefronts per request because each warp's loads are spread across more 128 B cache lines. With `blockDim.x = 32`, all threads in a warp share the same row, so the `A` load is a single broadcast address and the `B` load is one contiguous 128 B line, which costs one wavefront each. With 16×16 and 8×32, a warp spans 2 and 4 rows, so its `A` load touches 2 and 4 separate lines.
 
 ### Register & Block Tiling
 
