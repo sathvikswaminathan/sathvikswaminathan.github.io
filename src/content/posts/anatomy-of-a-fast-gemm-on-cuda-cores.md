@@ -911,7 +911,7 @@ A warp consists of 32 consecutive linear thread IDs, computed as:
 
 If `blockDim.x` is 32, every thread in a warp has the same `threadIdx.y`. The whole warp then reads the same element of `A`, and a single load is broadcast to all 32 threads. If `blockDim.x` is less than 32, a warp spans several rows of `A`, which sit 16 KB apart and so land in different cache lines. The L1 has to look each one up separately, and as the profiling below shows, it is that extra work inside the L1 — not extra DRAM traffic — that lowers throughput.
 
-Below is the performance for each block shape (`blockDim.x` × `blockDim.y`), averaged over 20 iterations of a 4096 × 4096 × 4096 SGEMM, with the SM clock locked at 900 MHz so every row is measured at the same clock:
+Below is the performance for each block shape (`blockDim.x` × `blockDim.y`):
 
 | Block shape | Time (ms) | TFLOP/s |
 |---|---|---|
