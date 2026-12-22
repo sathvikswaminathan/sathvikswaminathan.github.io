@@ -1026,4 +1026,21 @@ A 256-thread CTA at 128 registers per thread occupies 32,768 registers, exactly 
 
 However, the unrolled kernel can be launched with `__launch_bounds__(256, 2)` which tells `ptxas` to run atleast 2 CTAs per SM and accordingly introduce optimizations to reduce the register usage. unrolled kernel with these bounds reports a throughput of 3.01 TFLOP/sec, the same as the no unroll version.
 
-Out of all the issue stalls, `smsp__warp_issue_stalled_mio_throttle_per_warp_active.pct` is the highest at 29.21%.
+In this kernel, the busiest unit is the data stage of L1: both `l1tex__throughput.avg.pct_of_peak_sustained_elapsed` and `tpc__l1tex_data_pipe_lsu_wavefronts.avg.pct_of_peak_sustained_elapsed` are at 96.53%. With `mio_throttle` the top stall at 29.21%, the data stage is saturated by shared-memory traffic, either from too many `LDS`/`STS` instructions or from bank-conflict replays.
+
+The number of shared loads is already minimal (one `LDS.128` per 16 FFMAs for an 8×8 thread tile), so the problem is the cost of each load:
+
+$$
+\text{wavefronts per LDS} = \frac{\text{shared-load wavefronts}}{\text{LDS instructions}} = \frac{671{,}088{,}640}{134{,}217{,}728} = 5.0
+$$
+
+$$
+\text{conflict share} = \frac{\text{bank-conflict wavefronts}}{\text{shared-load wavefronts}} = \frac{268{,}435{,}456}{671{,}088{,}640} = 40\%
+$$
+
+where the shared-load wavefronts are `l1tex__data_pipe_lsu_wavefronts_mem_shared_op_ld.sum`, the bank-conflict wavefronts are `l1tex__data_bank_conflicts_pipe_lsu_mem_shared_op_ld.sum`, and the LDS instructions are `smsp__inst_executed_op_shared_ld.sum`.
+
+Transposing A in shared memory removes the conflicts on A's loads, and remapping each thread's columns of B removes the conflicts on B's loads. Warp tiling goes further by reducing the distinct data each warp reads per k-step, which lowers the wavefronts per load.
+
+### A Transpose
+
