@@ -1046,30 +1046,33 @@ Transposing `A` was meant to prevent exactly this kind of conflict, but because 
 
 ### A Transpose
 
-Transposing A from global to shared memory
+Transposing A on its way from global to shared memory:
+
 ```c
     float4 a4 = *reinterpret_cast<const float4*>(&A[a_row * K + k0 + a_col]);
-    // 4 scalar STS instructions instead of a single STS.128 in untransposed A 
+    // 4 scalar STS instructions, where the untransposed A needed a single STS.128
     As[a_col + 0][a_row] = a4.x;
     As[a_col + 1][a_row] = a4.y;
     As[a_col + 2][a_row] = a4.z;
     As[a_col + 3][a_row] = a4.w;
 ```
 
-Loading A into registers
+Loading A into registers:
+
 ```c
     for (int k = 0; k < BK; k++) {
-      // A's slice is now a row of As, so it vectorises exactly like B's
+      // A's slice is now a row of As, so it vectorizes exactly like B's
       *reinterpret_cast<float4*>(&a[0]) = *reinterpret_cast<float4*>(&As[k][ty * TM]);
       *reinterpret_cast<float4*>(&a[4]) = *reinterpret_cast<float4*>(&As[k][ty * TM + 4]);
 ```
 
-This kernel measures 2.99 TFLOP/s, a slight drop over the previous kernel.
+This kernel reaches 2.99 TFLOP/s, slightly lower than the previous kernel's 3.01 TFLOP/s.
 
 **Nsight Compute Analysis**
 
-`smsp__inst_executed_op_shared_st.sum` increases from 8,388,608 to 20,971,520 in this kernel because writes to A in shared memory are not being vectorized anymore, resulting in a small drop in the issue slot efficiency from 66/% to 65%. These stores also lead to additional bank conflicts (`l1tex__data_bank_conflicts_pipe_lsu_mem_shared_op_st.sum` went from 0 to 16,777,216).
+`smsp__inst_executed_op_shared_st.sum` rises from 8,388,608 to 20,971,520, because the stores of A into shared memory are no longer vectorized. As a result, issue slot efficiency dips slightly, from 66% to 65%. These stores also introduce new bank conflicts: `l1tex__data_bank_conflicts_pipe_lsu_mem_shared_op_st.sum` goes from 0 to 16,777,216. Within a warp, lanes with `a_col = 0` and `a_col = 4` write rows of `As` that are 4 × 128 = 512 floats apart, which maps them to the same bank.
 
+The shared-load conflict count, on the other hand, is unchanged at 268,435,456. This confirms that none of the load conflicts came from A; they all come from B.
 
 ### Eliminating A Tranpose's and B's bank conflicts
 
