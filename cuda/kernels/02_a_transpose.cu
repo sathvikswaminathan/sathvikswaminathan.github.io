@@ -80,11 +80,13 @@ kernel(int M, int N, int K, const float* __restrict__ A,
   for (int k0 = 0; k0 < K; k0 += BK) {
     // A: one coalesced LDG.128 into registers, then 4 scalar stores that
     // scatter the 4 consecutive k values down 4 rows of As.
+
     float4 a4 = *reinterpret_cast<const float4*>(&A[a_row * K + k0 + a_col]);
     As[a_col + 0][a_row] = a4.x;
     As[a_col + 1][a_row] = a4.y;
     As[a_col + 2][a_row] = a4.z;
     As[a_col + 3][a_row] = a4.w;
+    
 
     // B is untouched: contiguous in n on both sides, so one float4 each way.
     *reinterpret_cast<float4*>(&Bs[b_row][b_col]) =

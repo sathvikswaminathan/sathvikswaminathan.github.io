@@ -1038,12 +1038,39 @@ where the shared-load wavefronts are `l1tex__data_pipe_lsu_wavefronts_mem_shared
 
 So 40% of all shared-load wavefronts are caused by bank-conflicts. The only data read from shared memory is `A` and `B`, so the conflicts must come from one or both of them.
 
-**A.** In the source, each thread reads 8 values down a column of `As` (rows `ty*8` to `ty*8 + 7`) for every `k`. Threads with the same `ty` read the same rows, so the value is broadcast to them. A warp covers two values of `ty`, whose rows are 8 apart, i.e. 64 FP32s apart, which falls in the same banks. On paper that looks like a conflict. However, `BK` and `TM` are compile-time constants, so the compiler fully unrolls the `k` loop. The SASS shows that `ptxas` then merges the reads for `k = 0..3` (four consecutive FP32s in a row of `As`, 128 bits) into a single `LDS.128`, and likewise for `k = 4..7`. Shared memory serves 128-bit loads one quarter-warp (8 lanes) at a time, because one wavefront moves at most 128 bytes. Lanes 0–7 all share the same `ty`, so every quarter-warp reads a single address and gets it as a broadcast. The two rows that would collide are in different quarter-warps, so they never compete for a bank, and `A` causes no conflicts.
-
-Transposing `A` was meant to prevent exactly this kind of conflict, but because of the compiler's vectorization there was none to remove. As a check, I transposed `A` anyway: the load-conflict count stayed at exactly 268,435,456, which confirms that every conflict comes from `B`. 
-
 **B.** Each thread reads its 8 columns of `B` as two `LDS.128`s at `Bs[k][tx*8]` and `Bs[k][tx*8 + 4]`. Within a quarter-warp (`tx = 0..7`), the word offsets are 0, 8, 16, …, 56, so lanes `tx` and `tx + 4` (0 and 4, 1 and 5, 2 and 6, 3 and 7) read different addresses in the same four banks. Every quarter-warp is therefore a 2-way bank conflict.
 
+**A.** In the source, each thread reads 8 values down a column of `As` (rows `ty*8` to `ty*8 + 7`) for every `k`. Threads with the same `ty` read the same rows, so the value is broadcast to them. A warp covers two values of `ty`, whose rows are 8 apart, i.e. 64 FP32s apart, which falls in the same banks. On paper that looks like a conflict. However, `BK` and `TM` are compile-time constants, so the compiler fully unrolls the `k` loop. The SASS shows that `ptxas` then merges the reads for `k = 0..3` (four consecutive FP32s in a row of `As`, 128 bits) into a single `LDS.128`, and likewise for `k = 4..7`. Shared memory serves 128-bit loads one quarter-warp (8 lanes) at a time, because one wavefront moves at most 128 bytes. Lanes 0–7 all share the same `ty`, so every quarter-warp reads a single address and gets it as a broadcast. The two rows that would collide are in different quarter-warps, so they never compete for a bank, and `A` causes no conflicts.
+
+Transposing `A` was meant to prevent exactly this kind of conflict, but because of the compiler's vectorization there was none to remove. As a check, I transposed `A` anyway
 
 ### A Transpose
+
+Transposing A from global to shared memory
+```c
+    float4 a4 = *reinterpret_cast<const float4*>(&A[a_row * K + k0 + a_col]);
+    // 4 scalar STS instructions instead of a single STS.128 in untransposed A 
+    As[a_col + 0][a_row] = a4.x;
+    As[a_col + 1][a_row] = a4.y;
+    As[a_col + 2][a_row] = a4.z;
+    As[a_col + 3][a_row] = a4.w;
+```
+
+Loading A into registers
+```c
+    for (int k = 0; k < BK; k++) {
+      // A's slice is now a row of As, so it vectorises exactly like B's
+      *reinterpret_cast<float4*>(&a[0]) = *reinterpret_cast<float4*>(&As[k][ty * TM]);
+      *reinterpret_cast<float4*>(&a[4]) = *reinterpret_cast<float4*>(&As[k][ty * TM + 4]);
+```
+
+This kernel measures 2.99 TFLOP/s, a slight drop over the previous kernel.
+
+**Nsight Compute Analysis**
+
+`smsp__inst_executed_op_shared_st.sum` increases from 8,388,608 to 20,971,520 in this kernel because writes to A in shared memory are not being vectorized anymore, resulting in a small drop in the issue slot efficiency from 66/% to 65%. These stores also lead to additional bank conflicts (`l1tex__data_bank_conflicts_pipe_lsu_mem_shared_op_st.sum` went from 0 to 16,777,216).
+
+
+### Eliminating A Tranpose's and B's bank conflicts
+
 
