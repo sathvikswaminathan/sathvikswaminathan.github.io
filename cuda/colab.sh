@@ -477,6 +477,32 @@ prof_cmd() {
   printf './gemm prof %s %s' "$kernel" "$size"
 }
 
+# The ncu commands take KERNEL [SIZE] and nothing else. `run`/`solo` take the
+# harness's own <kernel|all> [size] [iters], and typing that form here used to
+# sail straight through: "all" landed in the size slot, the harness atoi'd it
+# to 0, and the only symptom was `needs a size that is a multiple of 128; got
+# 0` -- after a sync, a build and a clock lock. Catch it locally instead. The
+# check cannot live in prof_cmd: that runs inside $(...), where die() kills
+# only the subshell and the remote command would go out truncated.
+check_prof_args() {
+  local cmd="$1" kernel="$2" size="${3:-}" extra=("${@:4}")
+  local hint="./colab.sh $cmd${kernel:+ $kernel}"
+  if [ -n "$kernel" ] && ! kernel_names | grep -qxF -- "$kernel"; then
+    die "unknown kernel '$kernel'. The ladder is:
+  $(kernel_names | paste -sd' ')"
+  fi
+  if [ -n "$size" ] && [[ ! $size =~ ^[1-9][0-9]*$ ]]; then
+    die "$cmd takes KERNEL [SIZE]; '$size' is not a size.
+'all' and an iteration count are \`run\`/\`solo\` arguments -- ncu profiles a
+single launch of one kernel, so it needs neither.
+Try: $hint 4096"
+  fi
+  if [ "${#extra[@]}" -gt 0 ]; then
+    die "$cmd takes KERNEL [SIZE] only; don't know what to do with: ${extra[*]}
+Try: $hint ${size:-4096}"
+  fi
+}
+
 # `gemm prof` warms up before the launch worth profiling, exactly as the timed
 # path does, so the counters come from a launch in the same state as one of the
 # timed iterations rather than from a cold-cache first launch. ncu has to skip
@@ -667,6 +693,7 @@ case "${1:-}" in
 
   ncu)
     kernel="${2:?usage: ./colab.sh ncu KERNEL [SIZE]}"
+    check_prof_args ncu "$kernel" "${3:-}" "${@:4}"
     do_build gemm
     remote "SM_LOCK_FILE=$REMOTE_DIR/.sm_lock
       $find_tool
@@ -689,6 +716,7 @@ case "${1:-}" in
     ;;
 
   ncu-all)
+    check_prof_args ncu-all "" "${2:-}" "${@:3}"
     size="${2:-4096}"
     done_k=()
     for k in $(kernel_names); do
@@ -740,6 +768,7 @@ case "${1:-}" in
   # submetric suffixes, which a name-list check cannot see at all.
   ncu-check)
     kernel="${2:-reg_block_tiling}"
+    check_prof_args ncu-check "$kernel" "${3:-}" "${@:4}"
     size="${3:-1024}"
     do_build gemm
     remote "$find_tool
@@ -794,6 +823,7 @@ PY
 
   ncu-quick)
     kernel="${2:?usage: ./colab.sh ncu-quick KERNEL [SIZE]}"
+    check_prof_args ncu-quick "$kernel" "${3:-}" "${@:4}"
     do_build gemm
     remote "SM_LOCK_FILE=$REMOTE_DIR/.sm_lock
       $find_tool
@@ -822,6 +852,7 @@ PY
   # is the part most likely to differ across ncu versions.
   ncu-source)
     kernel="${2:?usage: ./colab.sh ncu-source KERNEL [SIZE]}"
+    check_prof_args ncu-source "$kernel" "${3:-}" "${@:4}"
     size="${3:-2048}"
     do_build gemm
     remote "SM_LOCK_FILE=$REMOTE_DIR/.sm_lock
@@ -868,6 +899,7 @@ PY
 
   ncu-rep)
     kernel="${2:?usage: ./colab.sh ncu-rep KERNEL [SIZE]}"
+    check_prof_args ncu-rep "$kernel" "${3:-}" "${@:4}"
     # --set full replays the kernel many times; 2048 keeps it to minutes, not
     # tens of minutes. Pass a size explicitly if you want 4096.
     size="${3:-2048}"
@@ -895,6 +927,8 @@ PY
     size=4096
     if [ "${1:-}" != "--" ] && [ -n "${1:-}" ]; then size="$1"; shift; fi
     if [ "${1:-}" = "--" ]; then shift; fi
+    # No extra-argument check here: everything left is passthrough for ncu.
+    check_prof_args ncu-raw "$kernel" "$size"
     do_build gemm
     remote "SM_LOCK_FILE=$REMOTE_DIR/.sm_lock
       $find_tool

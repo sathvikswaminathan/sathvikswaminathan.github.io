@@ -1040,13 +1040,24 @@ So 40% of all shared-load wavefronts are caused by bank-conflicts. The only data
 
 **B.** Each thread reads its 8 columns of `B` as two `LDS.128`s at `Bs[k][tx*8]` and `Bs[k][tx*8 + 4]`. Within a quarter-warp (`tx = 0..7`), the word offsets are 0, 8, 16, …, 56, so lanes `tx` and `tx + 4` (0 and 4, 1 and 5, 2 and 6, 3 and 7) read different addresses in the same four banks. Every quarter-warp is therefore a 2-way bank conflict.
 
+| tid | tx | Bank (b[0]) | Bank (b[4])|
+|---:|---:|---:|---:|
+| 0  | 0  | 0  | 4  |
+| 1  | 1  | 8  | 12 |
+| 2  | 2  | 16 | 20 |
+| 3  | 3  | 24 | 28 |
+| 4  | 4  | 0  | 4  |
+| 5  | 5  | 8  | 12 |
+| 6  | 6  | 16 | 20 |
+| 7  | 7  | 24 | 28 |
+
 **A.** In the source, each thread reads 8 values down a column of `As` (rows `ty*8` to `ty*8 + 7`) for every `k`. Threads with the same `ty` read the same rows, so the value is broadcast to them. A warp covers two values of `ty`, whose rows are 8 apart, i.e. 64 FP32s apart, which falls in the same banks. On paper that looks like a conflict. However, `BK` and `TM` are compile-time constants, so the compiler fully unrolls the `k` loop. The SASS shows that `ptxas` then merges the reads for `k = 0..3` (four consecutive FP32s in a row of `As`, 128 bits) into a single `LDS.128`, and likewise for `k = 4..7`. Shared memory serves 128-bit loads one quarter-warp (8 lanes) at a time, because one wavefront moves at most 128 bytes. Lanes 0–7 all share the same `ty`, so every quarter-warp reads a single address and gets it as a broadcast. The two rows that would collide are in different quarter-warps, so they never compete for a bank, and `A` causes no conflicts.
 
 Transposing `A` was meant to prevent exactly this kind of conflict, but because of the compiler's vectorization there was none to remove. As a check, I transposed `A` anyway
 
 ### A Transpose
 
-Transposing A on its way from global to shared memory:
+Here is `A` being transposed on its way from global memory into shared memory:
 
 ```c
     float4 a4 = *reinterpret_cast<const float4*>(&A[a_row * K + k0 + a_col]);
@@ -1057,7 +1068,9 @@ Transposing A on its way from global to shared memory:
     As[a_col + 3][a_row] = a4.w;
 ```
 
-Loading A into registers:
+> Note the asymmetry: the load from global memory is still vectorized, but the transpose forces the store into shared memory to be done one scalar at a time.
+
+And here is the matching load of `A` into registers:
 
 ```c
     for (int k = 0; k < BK; k++) {
@@ -1066,14 +1079,147 @@ Loading A into registers:
       *reinterpret_cast<float4*>(&a[4]) = *reinterpret_cast<float4*>(&As[k][ty * TM + 4]);
 ```
 
-This kernel reaches 2.99 TFLOP/s, slightly lower than the previous kernel's 3.01 TFLOP/s.
+This kernel reaches 2.99 TFLOP/s, a touch below the previous kernel's 3.01 TFLOP/s.
 
 **Nsight Compute Analysis**
 
-`smsp__inst_executed_op_shared_st.sum` rises from 8,388,608 to 20,971,520, because the stores of A into shared memory are no longer vectorized. As a result, issue slot efficiency dips slightly, from 66% to 65%. These stores also introduce new bank conflicts: `l1tex__data_bank_conflicts_pipe_lsu_mem_shared_op_st.sum` goes from 0 to 16,777,216. Within a warp, lanes with `a_col = 0` and `a_col = 4` write rows of `As` that are 4 × 128 = 512 floats apart, which maps them to the same bank.
+`smsp__inst_executed_op_shared_st.sum` rises from 8,388,608 to 20,971,520, since the stores of `A` into shared memory are no longer vectorized. Issue slot efficiency dips accordingly, from 66% to 65%. Those stores also bring new bank conflicts with them: `l1tex__data_bank_conflicts_pipe_lsu_mem_shared_op_st.sum` goes from 0 to 16,777,216. Within a warp, the lanes with `a_col = 0` and `a_col = 4` write rows of `As` that sit 4 × 128 = 512 floats apart, which puts them in the same bank. Laying out all 32 lanes of a warp:
 
-The shared-load conflict count, on the other hand, is unchanged at 268,435,456. This confirms that none of the load conflicts came from A; they all come from B.
+| tid | a_row | a_col | Word address | Bank |
+|---:|---:|---:|---:|---:|
+| 0  | 0  | 0 | 0   | 0  |
+| 1  | 0  | 4 | 512 | 0  |
+| 2  | 1  | 0 | 1   | 1  |
+| 3  | 1  | 4 | 513 | 1  |
+| 4  | 2  | 0 | 2   | 2  |
+| 5  | 2  | 4 | 514 | 2  |
+| 6  | 3  | 0 | 3   | 3  |
+| 7  | 3  | 4 | 515 | 3  |
+| 8  | 4  | 0 | 4   | 4  |
+| 9  | 4  | 4 | 516 | 4  |
+| 10 | 5  | 0 | 5   | 5  |
+| 11 | 5  | 4 | 517 | 5  |
+| 12 | 6  | 0 | 6   | 6  |
+| 13 | 6  | 4 | 518 | 6  |
+| 14 | 7  | 0 | 7   | 7  |
+| 15 | 7  | 4 | 519 | 7  |
+| 16 | 8  | 0 | 8   | 8  |
+| 17 | 8  | 4 | 520 | 8  |
+| 18 | 9  | 0 | 9   | 9  |
+| 19 | 9  | 4 | 521 | 9  |
+| 20 | 10 | 0 | 10  | 10 |
+| 21 | 10 | 4 | 522 | 10 |
+| 22 | 11 | 0 | 11  | 11 |
+| 23 | 11 | 4 | 523 | 11 |
+| 24 | 12 | 0 | 12  | 12 |
+| 25 | 12 | 4 | 524 | 12 |
+| 26 | 13 | 0 | 13  | 13 |
+| 27 | 13 | 4 | 525 | 13 |
+| 28 | 14 | 0 | 14  | 14 |
+| 29 | 14 | 4 | 526 | 14 |
+| 30 | 15 | 0 | 15  | 15 |
+| 31 | 15 | 4 | 527 | 15 |
 
-### Eliminating A Tranpose's and B's bank conflicts
+
+The shared-load conflict count, meanwhile, is unchanged at 268,435,456 — confirming that none of the load conflicts ever came from `A`. All of them come from `B`.
+
+### Eliminating A Transpose's and B's bank conflicts
+
+#### A Transpose -- Padding
+
+Padding each row of `As` with 4 extra floats shifts the banks touched by the odd tids (`a_col = 4`) over by 16.
+
+```c
+constexpr int APAD = 4;
+__shared__ float As[BK][BM + APAD]; 
+```
+
+The word address becomes `a_col` * 132 + `a_row`:
+
+| tid | a_row | a_col | Word address | Bank |
+|---:|---:|---:|---:|---:|
+| 0  | 0  | 0 | 0   | 0  |
+| 1  | 0  | 4 | 528 | 16 |
+| 2  | 1  | 0 | 1   | 1  |
+| 3  | 1  | 4 | 529 | 17 |
+| 4  | 2  | 0 | 2   | 2  |
+| 5  | 2  | 4 | 530 | 18 |
+| 6  | 3  | 0 | 3   | 3  |
+| 7  | 3  | 4 | 531 | 19 |
+| 8  | 4  | 0 | 4   | 4  |
+| 9  | 4  | 4 | 532 | 20 |
+| 10 | 5  | 0 | 5   | 5  |
+| 11 | 5  | 4 | 533 | 21 |
+| 12 | 6  | 0 | 6   | 6  |
+| 13 | 6  | 4 | 534 | 22 |
+| 14 | 7  | 0 | 7   | 7  |
+| 15 | 7  | 4 | 535 | 23 |
+| 16 | 8  | 0 | 8   | 8  |
+| 17 | 8  | 4 | 536 | 24 |
+| 18 | 9  | 0 | 9   | 9  |
+| 19 | 9  | 4 | 537 | 25 |
+| 20 | 10 | 0 | 10  | 10 |
+| 21 | 10 | 4 | 538 | 26 |
+| 22 | 11 | 0 | 11  | 11 |
+| 23 | 11 | 4 | 539 | 27 |
+| 24 | 12 | 0 | 12  | 12 |
+| 25 | 12 | 4 | 540 | 28 |
+| 26 | 13 | 0 | 13  | 13 |
+| 27 | 13 | 4 | 541 | 29 |
+| 28 | 14 | 0 | 14  | 14 |
+| 29 | 14 | 4 | 542 | 30 |
+| 30 | 15 | 0 | 15  | 15 |
+| 31 | 15 | 4 | 543 | 31 |
+
+This kernel reports a throughput of 3.05 TFLOP/s.
+
+**Nsight Compute Analysis**
+
+`l1tex__data_bank_conflicts_pipe_lsu_mem_shared_op_st.sum` has dropped to 0, which lifts issue slot efficiency to 67%. The padding is not free, though: `launch__shared_mem_per_block_static` grows from 8192 to 8320 bytes.
+
+#### Fixing B's conflicts
+
+The trick is to make each `float4` request from shared memory into the `b` register tile span all 32 banks, rather than splitting those 32 banks across the two loads as the previous kernel did.
+
+```c
+const int n0 = tx * 4;
+const int n1 = tx * 4 + BN / 2;
+```
+
+```c
+*reinterpret_cast<float4*>(&b[0]) = *reinterpret_cast<float4*>(&Bs[k][n0]);
+*reinterpret_cast<float4*>(&b[4]) = *reinterpret_cast<float4*>(&Bs[k][n1]);
+```
+
+Each quarter-warp now reads across all 32 banks, with no load conflicts:
+
+| tid | tx | Bank (b[0]) | Bank (b[4])|
+|---:|---:|---:|---:|
+| 0  | 0  | 0  | 0  |
+| 1  | 1  | 4  | 4  |
+| 2  | 2  | 8  | 8  |
+| 3  | 3  | 12 | 12 |
+| 4  | 4  | 16 | 16 |
+| 5  | 5  | 20 | 20 |
+| 6  | 6  | 24 | 24 |
+| 7  | 7  | 28 | 28 |
+
+The `b` register tile now holds two `float4`s that are 64 `float4`s apart instead of adjacent ones. The thread's 8 outputs therefore no longer correspond to 8 contiguous columns, so the epilogue has to write `acc` back to the matching columns of `C`:
+
+```c
+  for (int m = 0; m < TM; m++) {
+    const int row = ty * TM + m;
+    *reinterpret_cast<float4*>(&C[row * N + n0]) =
+        make_float4(acc[m][0], acc[m][1], acc[m][2], acc[m][3]);
+    *reinterpret_cast<float4*>(&C[row * N + n1]) =
+        make_float4(acc[m][4], acc[m][5], acc[m][6], acc[m][7]);
+  }
+```
+
+This kernel reports a throughput of 3.85 TFLOP/s.
+
+**Nsight Compute Analysis**
+
+`l1tex__data_bank_conflicts_pipe_lsu_mem_shared_op_ld.sum` drops to 0 and issue slot efficiency jumps to 84%.
 
 
