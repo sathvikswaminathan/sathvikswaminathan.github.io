@@ -898,37 +898,7 @@ We evaluate each kernel by adding the optimizations described above one at a tim
 
 ### cuBLAS -- The Baseline
 
-Every kernel below is measured against cuBLAS on the same problem, same clock, same harness. It reaches 4.44 TFLOP/s.
-
-**Nsight Compute Analysis**
-
-| Metric                                                        | cuBLAS      |
-| ------------------------------------------------------------- | ----------- |
-| TFLOP/s                                                       | 4.44        |
-| `gpu__time_duration.sum`                                      | 30.93 ms    |
-| issue slot efficiency (FMA warp inst / issue slot)            | 0.96        |
-| `sm__pipe_fma_cycles_active.avg.pct_of_peak_sustained_active` | 97.95%      |
-| `l1tex__throughput.avg.pct_of_peak_sustained_elapsed`         | 76.99%      |
-| `dram__throughput.avg.pct_of_peak_sustained_elapsed`          | 22.36%      |
-| `lts__t_sector_hit_rate.pct`                                  | 88.09%      |
-| `l1tex__data_bank_conflicts_pipe_lsu_mem_shared_op_ld.sum`    | 126,440     |
-| `l1tex__data_bank_conflicts_pipe_lsu_mem_shared_op_st.sum`    | 3,436,388   |
-| `l1tex__data_pipe_lsu_wavefronts_mem_shared_op_ld.sum`        | 269,348,328 |
-| `smsp__inst_executed_op_shared_ld.sum`                        | 134,905,856 |
-| `smsp__warp_issue_stalled_math_pipe_throttle`                 | 31.57%      |
-| `smsp__warp_issue_stalled_not_selected`                       | 31.64%      |
-| `smsp__warp_issue_stalled_barrier`                            | 7.56%       |
-| `smsp__warp_issue_stalled_mio_throttle`                       | 2.07%       |
-| `smsp__warp_issue_stalled_long_scoreboard`                    | 0.34%       |
-| `sm__warps_active.avg.pct_of_peak_sustained_active`           | 48.92%      |
-| `launch__block_size`                                          | 128         |
-| `launch__registers_per_thread`                                | 122         |
-| `launch__shared_mem_per_block_static`                         | 12,544 B    |
-| `launch__occupancy_limit_registers` (CTAs/SM)                 | 4           |
-
-This is the shape to aim for. The FMA pipe runs at 97.95% of peak and 96% of issue slots carry an FMA, so almost every cycle the scheduler has something useful to send. The two dominant stalls, `math_pipe_throttle` and `not_selected`, are both signs of success rather than failure: warps are queued behind a pipe that is already full, and there are more ready warps than slots to issue them. The memory stalls that dominate every kernel below — `long_scoreboard` at 0.34%, `mio_throttle` at 2.07% — have essentially been engineered away.
-
-Two details worth noting, because they cut against the advice this post arrives at. cuBLAS does not run conflict-free: it takes 3,436,388 shared-store conflicts, apparently judging the cost worth paying for the layout it wants. And it does this at 48.92% achieved occupancy, no better than the kernels below — latency here is hidden by instruction-level parallelism within each warp, not by having more warps to switch to.
+Every kernel below is measured against cuBLAS on the same matrix and same clock. It reaches 4.44 TFLOP/s.
 
 ### Inner Product
 
