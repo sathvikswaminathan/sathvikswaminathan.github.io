@@ -115,6 +115,19 @@
 #   from the same clock. Override the control mode with COLAB_NCU_CLOCK=base.
 #   ncu prints "Running with unmodified GPU clocks" regardless: that is it
 #   saying it is not managing the clock itself, not that the clock is unpinned.
+#   Each ncu command says so inline when a lock is in force, and samples the
+#   clock across the profile to print the same [clock] block run/bench do, so
+#   a profile reports whether its own lock held instead of leaving ncu's
+#   warning as the last word. Those samples go to KERNEL.clocks.csv on the
+#   runtime, not the clocks.csv that bench writes and archives.
+#
+#   ncu writes its log -- ==WARNING==, ==PROF==, ==ERROR== -- to stdout, the
+#   same stream as the CSV, so the .ncu.err file beside a profile is empty
+#   even when the profile failed. The ==lines== are pulled back out of the
+#   CSV instead. Nor is ncu's exit code the test: a launch selector that
+#   matched nothing exits 0 with a banner and no counters, which would reach
+#   ncu-table as an empty column. A profile with no "ID" header row is
+#   rejected on the runtime and not fetched.
 #
 #   The counters come from ONE launch, and it is the same launch a timed
 #   iteration would be: `gemm prof` runs the harness's warm-ups first and then
@@ -137,6 +150,12 @@
 # traceback ending in RuntimeError("Connection was lost."); calls that had not
 # started running anything yet are reconnected and retried $COLAB_RETRIES
 # times (default 3). See the colab_exec comment for what is and is not retried.
+# The short subcommands either side of it -- `download`, `status` -- are also
+# bounded at $COLAB_CLI_TIMEOUT seconds (default 120) and retried, because the
+# CLI's own HTTP limit is 300 s *between bytes*: a stalled fetch of a finished
+# profile otherwise sits mute for five minutes with the remote work already
+# done and every line of its output already on screen, which looks exactly
+# like a hang at the end of the run.
 
 set -euo pipefail
 
@@ -150,6 +169,15 @@ IDLE="${COLAB_TIMEOUT:-180}"
 # How many times to re-issue a call the Colab websocket dropped. See
 # colab_exec below for which failures are retried and why. 1 disables it.
 RETRIES="${COLAB_RETRIES:-3}"
+# Wall-clock ceiling, in seconds, for the short `colab` subcommands that are
+# not `exec` -- download and status. Those move at most a few hundred KB and
+# should take a second; the CLI's own HTTP timeout is (30 s connect, 300 s
+# between bytes), so a stalled transfer sits silent for five minutes and then
+# fails. A `./colab.sh ncu` that has printed everything the runtime had to say
+# and then appears to hang forever is this. Bounded and retried instead.
+# `exec` is deliberately not covered: a bench or an `ncu --set full` really can
+# run for tens of minutes, and $IDLE (silence, not duration) is its limit.
+CLI_TIMEOUT="${COLAB_CLI_TIMEOUT:-120}"
 # SM clock to pin before every timed run, in MHz. Empty = leave the clock to
 # the driver (boost, then sag). 900 is what a T4 holds through a 4096^3 GEMM
 # with cuBLAS in the ladder; see the CLOCKS block at the top for the numbers.
@@ -254,24 +282,51 @@ colab_exec() {
 # colab_retry SUBCOMMAND ARGS...  -- same, for `colab` subcommands that run
 # nothing on the runtime (download, status). Those are idempotent, so there is
 # no mid-command case to worry about and every drop is retried.
+#
+# Two things here that colab_exec does not need:
+#
+#   - a wall-clock timeout. These calls are a single HTTP round trip against
+#     the contents API, and the CLI bounds it at 300 s *between bytes*, not
+#     end to end. A transfer that stalls therefore produces no output, no
+#     error and no exit for five minutes, which from the outside is
+#     indistinguishable from a hang -- and it lands after the remote command
+#     has already printed its last line, so the run looks wedged at the very
+#     end. $CLI_TIMEOUT turns that into a retry.
+#   - </dev/null. stderr is captured to a file here, so if the CLI ever
+#     decided to prompt (an expired token drops into the OAuth flow, which
+#     ends in a bare `input()`), the prompt would be invisible and the read
+#     would block forever. EOF makes it fail instead.
 colab_retry() {
   need_cli
-  local err rc try=1
+  local err rc try=1 why
   err="$(mktemp)"
   while :; do
     rc=0
-    colab "$@" 2> "$err" || rc=$?
-    if [ "$rc" -eq 0 ] || [ "$try" -ge "$RETRIES" ] ||
-       ! grep -qE "$TRANSIENT" "$err"; then
+    timeout "$CLI_TIMEOUT" colab "$@" </dev/null 2> "$err" || rc=$?
+    # 124 is timeout(1)'s "I killed it". Retryable for the same reason a
+    # dropped socket is: nothing ran on the runtime, so re-issuing is free.
+    why=""
+    if [ "$rc" -eq 124 ]; then
+      why="no response in ${CLI_TIMEOUT}s"
+    elif [ "$rc" -ne 0 ] && grep -qE "$TRANSIENT" "$err"; then
+      why="$(grep -oE "$TRANSIENT" "$err" | head -1)"
+    fi
+    if [ "$rc" -eq 0 ] || [ -z "$why" ] || [ "$try" -ge "$RETRIES" ]; then
       break
     fi
     printf '[colab.sh] %s -- retrying `colab %s` (attempt %d of %d)\n' \
-      "$(grep -oE "$TRANSIENT" "$err" | head -1)" "$1" "$((try + 1))" \
-      "$RETRIES" >&2
+      "$why" "$1" "$((try + 1))" "$RETRIES" >&2
     try=$((try + 1))
     sleep $((try * 2))
   done
   if [ "$rc" -ne 0 ] && [ -s "$err" ]; then cat "$err" >&2; fi
+  if [ "$rc" -eq 124 ]; then
+    printf '%s\n' \
+      "[colab.sh] \`colab $1\` got no response in ${CLI_TIMEOUT}s on all $RETRIES attempts." \
+      '           The runtime is probably fine and the work is already done on it --' \
+      '           this is only the transfer back. Check with `./colab.sh status`, then' \
+      "           re-fetch with \`./colab.sh pull\`. COLAB_CLI_TIMEOUT raises the ceiling." >&2
+  fi
   rm -f "$err"
   return "$rc"
 }
@@ -362,6 +417,35 @@ find_tool() {
   return 1
 }'
 
+# ncu writes its own log -- ==WARNING==, ==PROF== and, crucially, ==ERROR== --
+# to STDOUT, the same stream the CSV goes to. Not to stderr. So the obvious
+# `--csv > k.ncu.csv 2> k.ncu.err` leaves k.ncu.err at zero bytes on a good
+# run and on a bad one alike, and `tail k.ncu.err` prints nothing precisely
+# when there is something to report; the failure text is sitting in the CSV.
+#
+# Success is also not the exit code. ncu exits 0 with a CSV containing only
+# its banner when the launch selector matched nothing -- so a wrong
+# --launch-skip, or a kernel that ran fewer times than expected, is silent,
+# and the hole only turns up later as an empty column in ncu-table. The test
+# that means anything is whether the CSV has ncu's "ID" header row.
+ncu_report='
+ncu_report() {   # ncu_report CSV ERRFILE RC
+  grep -aE "^==" "$1" | tail -20
+  [ -s "$2" ] || rm -f "$2"
+  [ -s "$2" ] && { echo "[ncu] stderr:"; tail -5 "$2"; }
+  if grep -qa "^\"ID\"," "$1"; then
+    echo "[ncu] $(grep -ca "^\"[0-9]" "$1") metric rows in $1"
+    return "$3"
+  fi
+  echo "[ncu] EMPTY PROFILE: $1 has no \"ID\" header row, so ncu collected"
+  echo "[ncu] nothing. The ==ERROR==/==WARNING== lines above are the reason."
+  echo "[ncu] A launch selector that matched no launch exits 0 and looks like"
+  echo "[ncu] this; so does a metric the device refuses. Not fetching it."
+  [ "$3" -eq 0 ] && return 1
+  return "$3"
+}
+'
+
 # Pin the SM clock if one was asked for, sample it while the benchmark runs,
 # and print what it actually did next to the numbers it produced.
 #
@@ -422,6 +506,18 @@ clock_lock() {
 
 # Releases only a lock this invocation set. A session lock from
 # `./colab.sh lock` is left standing; `./colab.sh unlock` is what clears that.
+# ncu prints "Running with unmodified GPU clocks" at every --clock-control
+# setting, including when a lock is in force -- it is ncu saying it is not
+# managing the clock itself, not that the clock is unpinned. It reads like the
+# exact opposite, and it is the first thing on screen after the lock is
+# confirmed, so say so there rather than only in the header comment.
+clock_ncu_note() {
+  [ -n "${LOCK_WANT:-}" ] || return 0
+  echo "[lock] ncu will warn \"Running with unmodified GPU clocks\": that is"
+  echo "[lock] --clock-control leaving the $LOCK_WANT MHz lock alone, not the"
+  echo "[lock] lock failing. The [clock] block below is what adjudicates it."
+}
+
 clock_unlock() {
   if [ -n "${LOCK_WANT:-}" ] && [ -z "${LOCK_INHERITED:-}" ]; then
     if nvidia-smi -rgc >/dev/null 2>&1; then
@@ -466,11 +562,16 @@ clock_fields() {
   echo "[clock] driver exposes no throttle-reason fields; sampling clock only"
 }
 
+# clock_start [FILE] -- FILE defaults to clocks.csv, which is what run/bench
+# write and what `bench` archives. The ncu commands pass their own name: a
+# profile and a bench of the same kernel are routinely run back to back, and
+# sharing one filename would have the second quietly overwrite the first.
 clock_start() {
-  rm -f clocks.csv
+  CLOCK_CSV="${1:-clocks.csv}"
+  rm -f "$CLOCK_CSV"
   clock_fields
   nvidia-smi --query-gpu="$CLOCK_Q" \
-    --format=csv,noheader,nounits -lms 250 > clocks.csv 2>/dev/null &
+    --format=csv,noheader,nounits -lms 250 > "$CLOCK_CSV" 2>/dev/null &
   CLOCK_PID=$!
 }
 
@@ -479,33 +580,34 @@ clock_start() {
 # to be on the whole field -- "Not Active" contains "Active" as a substring,
 # so a grep for it reports every sample as throttled.
 clock_throttle() {
-  [ "$(head -1 clocks.csv | awk -F, "{print NF}")" -ge 6 ] || return 1
+  [ "$(head -1 "$CLOCK_CSV" | awk -F, "{print NF}")" -ge 6 ] || return 1
   awk -F, "function t(s) { gsub(/^ +| +\$/, \"\", s); return s }
     { if (t(\$4) == \"Active\") p++
       if (t(\$5) == \"Active\") h++
       if (t(\$6) == \"Active\") c++ }
-    END { printf \"%d %d %d\", p + 0, h + 0, c + 0 }" clocks.csv
+    END { printf \"%d %d %d\", p + 0, h + 0, c + 0 }" "$CLOCK_CSV"
 }
 
 clock_report() {
+  CLOCK_CSV="${CLOCK_CSV:-clocks.csv}"
   if [ -n "${CLOCK_PID:-}" ]; then
     kill $CLOCK_PID 2>/dev/null
     wait $CLOCK_PID 2>/dev/null
   fi
-  if [ ! -s clocks.csv ]; then
+  if [ ! -s "$CLOCK_CSV" ]; then
     echo "[clock] sampling unavailable on this runtime"
     if [ -n "${LOCK_WANT:-}" ]; then
       echo "[clock] so the $LOCK_WANT MHz lock could not be verified under load"
     fi
     return 0
   fi
-  cut -d, -f1 clocks.csv | tr -d " " | sort -n > clocks.sm
+  cut -d, -f1 "$CLOCK_CSV" | tr -d " " | sort -n > clocks.sm
   n=$(wc -l < clocks.sm)
   lo=$(head -1 clocks.sm)
   hi=$(tail -1 clocks.sm)
   med=$(sed -n "$((n / 2 + 1))p" clocks.sm)
-  tmax=$(cut -d, -f2 clocks.csv | tr -d " " | sort -n | tail -1)
-  pmax=$(cut -d, -f3 clocks.csv | tr -d " " | sort -n | tail -1)
+  tmax=$(cut -d, -f2 "$CLOCK_CSV" | tr -d " " | sort -n | tail -1)
+  pmax=$(cut -d, -f3 "$CLOCK_CSV" | tr -d " " | sort -n | tail -1)
   rm -f clocks.sm
   echo
   echo "[clock] SM $med MHz median over $n samples (min $lo, max $hi)"
@@ -607,7 +709,15 @@ ncu_select() {
   printf -- '--launch-skip %s --launch-count 1' "${n:-3}"
 }
 
-fetch() {  # fetch REMOTE_BASENAME -> reports/
+# fetch REMOTE_BASENAME -> reports/
+#
+# Announced before it starts, not just on success. This is the last step of
+# every profiling command and the only one with no output of its own, so a
+# stalled transfer used to look like the whole script hanging after the
+# runtime had finished -- with nothing on screen to say which file, or even
+# that a transfer was what it was waiting on.
+fetch() {
+  echo "fetching $1 ..." >&2
   colab_retry download -s "$SESSION" "$REMOTE_DIR/$1" "$REPORTS/$1" &&
     echo "-> reports/$1"
 }
@@ -642,7 +752,7 @@ case "${1:-}" in
 
   status)
     need_cli
-    colab status -s "$SESSION" || true
+    colab_retry status -s "$SESSION" || true
     remote "nvidia-smi; nvcc --version | tail -2"
     ;;
 
@@ -791,14 +901,19 @@ case "${1:-}" in
     do_build gemm
     remote "SM_LOCK_FILE=$REMOTE_DIR/.sm_lock
       $find_tool
-      $clock_lock
+      $ncu_report
+      $clock_lock$clock_watch
       NCU=\$(find_tool ncu) || { echo 'ncu not found; run ./colab.sh nsight-install'; exit 127; }
       cd $REMOTE_DIR || exit 1
       clock_lock '$LOCK_SM'
+      clock_ncu_note
+      clock_start $kernel.clocks.csv
       \$NCU --target-processes all --clock-control $NCU_CLOCK \
         $(ncu_select) --metrics '$(metric_list)' --csv \
         $(prof_cmd "$kernel" "${3:-}") > $kernel.ncu.csv 2> $kernel.ncu.err
-      rc=\$?; tail -20 $kernel.ncu.err; head -3 $kernel.ncu.csv
+      rc=\$?
+      ncu_report $kernel.ncu.csv $kernel.ncu.err \$rc; rc=\$?
+      clock_report
       clock_unlock
       exit \$rc"
     fetch "$kernel.ncu.csv"
@@ -866,12 +981,14 @@ case "${1:-}" in
     size="${3:-1024}"
     do_build gemm
     remote "$find_tool
+      $ncu_report
       NCU=\$(find_tool ncu) || { echo 'ncu not found; run ./colab.sh nsight-install'; exit 127; }
       cd $REMOTE_DIR || exit 1
       \$NCU --target-processes all --clock-control $NCU_CLOCK \
         $(ncu_select) --metrics '$(metric_list)' --csv \
         $(prof_cmd "$kernel" "$size") > ncu-check.csv 2> ncu-check.err
-      rc=\$?; [ \$rc -eq 0 ] || tail -20 ncu-check.err
+      rc=\$?
+      ncu_report ncu-check.csv ncu-check.err \$rc; rc=\$?
       exit \$rc"
     fetch "ncu-check.csv"
     python3 - "$REPORTS/ncu-check.csv" "$HERE/metrics.txt" <<'PY'
@@ -921,15 +1038,18 @@ PY
     do_build gemm
     remote "SM_LOCK_FILE=$REMOTE_DIR/.sm_lock
       $find_tool
-      $clock_lock
+      $clock_lock$clock_watch
       NCU=\$(find_tool ncu) || { echo 'ncu not found; run ./colab.sh nsight-install'; exit 127; }
       cd $REMOTE_DIR || exit 1
       clock_lock '$LOCK_SM'
+      clock_ncu_note
+      clock_start $kernel.clocks.csv
       \$NCU --target-processes all --clock-control $NCU_CLOCK \
         $(ncu_select) --set detailed \
         --section SpeedOfLight --section WarpStateStats \
         --section SchedulerStats --section Occupancy --section MemoryWorkloadAnalysis \
         $(prof_cmd "$kernel" "${3:-}") 2>&1; rc=\$?
+      clock_report
       clock_unlock
       exit \$rc"
     ;;
@@ -951,10 +1071,12 @@ PY
     do_build gemm
     remote "SM_LOCK_FILE=$REMOTE_DIR/.sm_lock
       $find_tool
-      $clock_lock
+      $clock_lock$clock_watch
       NCU=\$(find_tool ncu) || { echo 'ncu not found; run ./colab.sh nsight-install'; exit 127; }
       cd $REMOTE_DIR || exit 1
       clock_lock '$LOCK_SM'
+      clock_ncu_note
+      clock_start $kernel.clocks.csv
       \$NCU --target-processes all --clock-control $NCU_CLOCK \
         $(ncu_select) --section SourceCounters --import-source yes \
         -f -o $kernel.source $(prof_cmd "$kernel" "$size") 2>&1 | tail -15
@@ -965,6 +1087,7 @@ PY
           { echo '[source] --page source export failed; use the GUI on the .ncu-rep:'
             tail -3 $kernel.source.err; rm -f $kernel.source.csv; }
       fi
+      clock_report
       clock_unlock
       exit \$rc"
     fetch "$kernel.source.ncu-rep" || true
@@ -1000,13 +1123,16 @@ PY
     do_build gemm
     remote "SM_LOCK_FILE=$REMOTE_DIR/.sm_lock
       $find_tool
-      $clock_lock
+      $clock_lock$clock_watch
       NCU=\$(find_tool ncu) || { echo 'ncu not found; run ./colab.sh nsight-install'; exit 127; }
       cd $REMOTE_DIR || exit 1
       clock_lock '$LOCK_SM'
+      clock_ncu_note
+      clock_start $kernel.clocks.csv
       \$NCU --target-processes all --clock-control $NCU_CLOCK \
         $(ncu_select) --set full --import-source yes -f -o $kernel \
         $(prof_cmd "$kernel" "$size") 2>&1 | tail -20; rc=\${PIPESTATUS[0]}
+      clock_report
       clock_unlock
       exit \$rc"
     fetch "$kernel.ncu-rep"
@@ -1026,11 +1152,14 @@ PY
     do_build gemm
     remote "SM_LOCK_FILE=$REMOTE_DIR/.sm_lock
       $find_tool
-      $clock_lock
+      $clock_lock$clock_watch
       NCU=\$(find_tool ncu) || { echo 'ncu not found; run ./colab.sh nsight-install'; exit 127; }
       cd $REMOTE_DIR || exit 1
       clock_lock '$LOCK_SM'
+      clock_ncu_note
+      clock_start $kernel.clocks.csv
       \$NCU $* $(prof_cmd "$kernel" "$size") 2>&1; rc=\$?
+      clock_report
       clock_unlock
       exit \$rc"
     ;;
