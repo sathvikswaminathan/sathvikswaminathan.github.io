@@ -133,6 +133,10 @@
 #
 # Transport: everything goes through `colab exec` (Python on stdin), not
 # `colab ssh`, so no local ssh key is needed and it works non-interactively.
+# The websocket under it drops now and then, which the CLI reports as a rich
+# traceback ending in RuntimeError("Connection was lost."); calls that had not
+# started running anything yet are reconnected and retried $COLAB_RETRIES
+# times (default 3). See the colab_exec comment for what is and is not retried.
 
 set -euo pipefail
 
@@ -143,6 +147,9 @@ REMOTE_DIR="${COLAB_REMOTE_DIR:-/content/gemm}"
 # `colab exec --timeout` is an *idle* limit: how long output may be silent.
 # The remote wrapper emits a heartbeat, so this only trips on a dead session.
 IDLE="${COLAB_TIMEOUT:-180}"
+# How many times to re-issue a call the Colab websocket dropped. See
+# colab_exec below for which failures are retried and why. 1 disables it.
+RETRIES="${COLAB_RETRIES:-3}"
 # SM clock to pin before every timed run, in MHz. Empty = leave the clock to
 # the driver (boost, then sag). 900 is what a T4 holds through a 4096^3 GEMM
 # with cuBLAS in the ladder; see the CLOCKS block at the top for the numbers.
@@ -185,6 +192,91 @@ every command will re-prompt. Reinstall with the file backend:
 }
 
 # ---------------------------------------------------------------------------
+# Transient websocket drops.
+#
+# The CLI has no reconnect. When the socket to the runtime goes away it raises
+# RuntimeError("Connection was lost.") out of colab_cli/runtime.py and typer
+# dumps a full rich traceback to stderr -- which looks like a bug in this
+# script and is not: the session is still up, and the next `colab exec`
+# reconnects and works. `./colab.sh list` failing on the build while the sync
+# immediately before it succeeded is the signature.
+#
+# A retry is only unambiguously safe when the attempt printed nothing. Every
+# drop seen so far has been inside the preamble `colab exec` runs before our
+# payload (an `os.makedirs('/content'); os.chdir('/content')`), so no remote
+# work had started. A drop mid-command is a different animal -- make, ncu or a
+# benchmark may still be running on the runtime, and re-issuing would put two
+# of them on one GPU -- so that one is reported rather than quietly repeated.
+#
+# Note the asymmetry with the idle timeout: a TimeoutError is never retried,
+# because that one means the remote command really did go silent.
+# ---------------------------------------------------------------------------
+TRANSIENT='Connection was lost|Kernel .* before the code finished|ConnectionClosed|RemoteDisconnected|Connection reset by peer|Broken pipe|Server disconnected'
+
+# colab_exec ARGS... < payload   -- `colab exec`, retried through a drop.
+colab_exec() {
+  need_cli
+  local payload out err rc try=1
+  payload="$(mktemp)"; out="$(mktemp)"; err="$(mktemp)"
+  cat > "$payload"
+  while :; do
+    rc=0
+    # stderr to a file, not the terminal: it is where the traceback lands, and
+    # printing one before a successful retry is exactly the noise being fixed.
+    # pipefail (set above) makes this status colab's, not tee's.
+    { colab exec "$@" < "$payload" 2> "$err" | tee "$out"; } || rc=$?
+    if [ "$rc" -eq 0 ] || [ "$try" -ge "$RETRIES" ] || [ -s "$out" ] ||
+       ! grep -qE "$TRANSIENT" "$err"; then
+      break
+    fi
+    printf '[colab.sh] %s -- reconnecting (attempt %d of %d)\n' \
+      "$(grep -oE "$TRANSIENT" "$err" | head -1)" "$((try + 1))" "$RETRIES" >&2
+    try=$((try + 1))
+    sleep $((try * 2))
+  done
+  if [ "$rc" -ne 0 ] && [ -s "$err" ]; then cat "$err" >&2; fi
+  if [ "$rc" -ne 0 ] && grep -qE "$TRANSIENT" "$err"; then
+    if [ -s "$out" ]; then
+      printf '%s\n' \
+        '[colab.sh] The websocket dropped mid-command, so this was NOT retried:' \
+        '           whatever it started may still be running on the runtime.' >&2
+    else
+      printf '[colab.sh] The websocket dropped on all %d attempts.\n' "$RETRIES" >&2
+    fi
+    printf '%s\n' \
+      '           The session itself is probably fine -- `./colab.sh status`,' \
+      '           then re-run. COLAB_RETRIES raises the retry count.' >&2
+  fi
+  rm -f "$payload" "$out" "$err"
+  return "$rc"
+}
+
+# colab_retry SUBCOMMAND ARGS...  -- same, for `colab` subcommands that run
+# nothing on the runtime (download, status). Those are idempotent, so there is
+# no mid-command case to worry about and every drop is retried.
+colab_retry() {
+  need_cli
+  local err rc try=1
+  err="$(mktemp)"
+  while :; do
+    rc=0
+    colab "$@" 2> "$err" || rc=$?
+    if [ "$rc" -eq 0 ] || [ "$try" -ge "$RETRIES" ] ||
+       ! grep -qE "$TRANSIENT" "$err"; then
+      break
+    fi
+    printf '[colab.sh] %s -- retrying `colab %s` (attempt %d of %d)\n' \
+      "$(grep -oE "$TRANSIENT" "$err" | head -1)" "$1" "$((try + 1))" \
+      "$RETRIES" >&2
+    try=$((try + 1))
+    sleep $((try * 2))
+  done
+  if [ "$rc" -ne 0 ] && [ -s "$err" ]; then cat "$err" >&2; fi
+  rm -f "$err"
+  return "$rc"
+}
+
+# ---------------------------------------------------------------------------
 # Remote execution.
 #
 # The command is base64'd so nothing has to survive two layers of shell
@@ -197,7 +289,7 @@ remote() {
   need_cli
   local b64
   b64="$(printf '%s' "$1" | base64 -w0)"
-  sed "s|@@CMD@@|$b64|" <<'PY' | colab exec -s "$SESSION" --timeout "$IDLE"
+  sed "s|@@CMD@@|$b64|" <<'PY' | colab_exec -s "$SESSION" --timeout "$IDLE"
 import base64, subprocess, sys, threading, time
 
 cmd = base64.b64decode("@@CMD@@").decode()
@@ -240,7 +332,7 @@ do_sync() {
           --exclude='*.sass' --exclude='*.ncu-rep' --exclude='*.nsys-rep' \
           harness.cu harness.cuh kernels standalone Makefile metrics.txt \
         | base64 -w0)"
-  sed "s|@@TAR@@|$b64|" <<PY | colab exec -s "$SESSION" --timeout "$IDLE"
+  sed "s|@@TAR@@|$b64|" <<PY | colab_exec -s "$SESSION" --timeout "$IDLE"
 import base64, io, os, tarfile
 dst = "$REMOTE_DIR"
 os.makedirs(dst, exist_ok=True)
@@ -516,7 +608,7 @@ ncu_select() {
 }
 
 fetch() {  # fetch REMOTE_BASENAME -> reports/
-  colab download -s "$SESSION" "$REMOTE_DIR/$1" "$REPORTS/$1" &&
+  colab_retry download -s "$SESSION" "$REMOTE_DIR/$1" "$REPORTS/$1" &&
     echo "-> reports/$1"
 }
 
@@ -558,7 +650,9 @@ case "${1:-}" in
 
   probe)
     need_cli
-    colab exec -s "$SESSION" --timeout "$IDLE" -f "$HERE/probe_env.py"
+    # Fed on stdin rather than with -f so it goes through colab_exec's retry
+    # like every other payload; the CLI treats the two the same for a .py.
+    colab_exec -s "$SESSION" --timeout "$IDLE" < "$HERE/probe_env.py"
     ;;
 
   sync)  do_sync ;;
@@ -971,7 +1065,8 @@ PY
 
   pull)
     need_cli
-    colab download -s "$SESSION" "${2:?usage: ./colab.sh pull REMOTE [LOCAL]}" \
+    colab_retry download -s "$SESSION" \
+      "${2:?usage: ./colab.sh pull REMOTE [LOCAL]}" \
       "${3:-$REPORTS/$(basename "$2")}"
     ;;
 

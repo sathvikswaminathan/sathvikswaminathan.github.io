@@ -3,6 +3,7 @@ author: Sathvik Swaminathan
 pubDatetime: 2026-10-20T05:00:00Z
 title: Anatomy of a Fast GEMM on CUDA Cores
 featured: true
+draft: true
 tags:
   - gpu
   - performance
@@ -1220,6 +1221,72 @@ This kernel reports a throughput of 3.85 TFLOP/s.
 
 **Nsight Compute Analysis**
 
-`l1tex__data_bank_conflicts_pipe_lsu_mem_shared_op_ld.sum` drops to 0 and issue slot efficiency jumps to 84%.
+`l1tex__data_bank_conflicts_pipe_lsu_mem_shared_op_ld.sum` drops to 0, and issue slot efficiency jumps to 84%. `sm__pipe_fma_cycles_active.avg.pct_of_peak_sustained_active` rises to 85% as well. Among the issue stalls, `math_pipe_throttle` and `not_selected` are now the highest, which is a healthy sign: the FMA pipe is busy, and there are more ready warps than issue slots. The next largest stall is `long_scoreboard` at 12.5%, i.e. warps waiting on the global loads of each BK slice. One way to reduce it is to double-buffer the BK slices from global into shared memory, so that loading the next slice overlaps with computing on the current one.
 
+Before doing that, I want to test the effect of warp tiling. Warp tiling groups each warp's threads so they share more of the same data, so the warp needs fewer different values from shared memory at each step, with more of each value broadcast across lanes. However, this kernel has already eliminated its bank conflicts.
+
+>> This kernel consumed 125 registers per thread (`launch__registers_per_thread` = 125), a few registers below the 128 registers per thread limit to ensure 2 CTAs run per SM without any local memory spillage.
+
+### Warp Tiling
+
+Declaring the warp and lane grid sizes
+
+```c
+constexpr int WM = 32, WN = 64;        // warp tile: 8 warps cover 128x128
+constexpr int LM = 4, LN = 8;          // lane grid inside a warp: 32 lanes
+constexpr int WARPS_N = BN / WN;       // 2 warps wide
+constexpr int WARPS_M = BM / WM;       // 4 warps tall
+```
+
+Each CTA will have 8 warps arranged as 4x2. Each of threads in the warp owns rows m0..m0 + 7 and columsn n0..n0+3 and n1..n1+3
+
+```c
+const int warp_id = tid / 32;
+// Warp's position in the 4x2 grid of 32x64 warp tiles.
+const int warp_m = warp_id / WARPS_N;   // 0..3
+const int warp_n = warp_id % WARPS_N;   // 0..1
+
+// Lane's position in the 4x8 lane grid inside that warp tile.
+const int lane_m = lane / LN;           // 0..3
+const int lane_n = lane % LN;           // 0..7
+
+// This thread's 8 rows, and its two column groups WN/2 apart.
+const int m0 = warp_m * WM + lane_m * TM;
+const int n0 = warp_n * WN + lane_n * 4;
+const int n1 = n0 + WN / 2;
+```
+
+Each of the threads in a CTA now load their correpsonding register tiles of A and B
+
+```c
+for (int k = 0; k < BK; k++) {
+    // A: 8 contiguous rows. Across the warp this resolves to 4 distinct
+    // addresses, 8 floats apart -- broadcast within a quarter-warp, and in
+    // different banks across them.
+    *reinterpret_cast<float4*>(&a[0]) = *reinterpret_cast<float4*>(&As[k][m0]);
+    *reinterpret_cast<float4*>(&a[4]) = *reinterpret_cast<float4*>(&As[k][m0 + 4]);
+
+    // B: two 4-wide groups 32 columns apart, inside the warp's 64-wide half.
+    *reinterpret_cast<float4*>(&b[0]) = *reinterpret_cast<float4*>(&Bs[k][n0]);
+    *reinterpret_cast<float4*>(&b[4]) = *reinterpret_cast<float4*>(&Bs[k][n1]);
+
+    for (int m = 0; m < TM; m++)
+        for (int n = 0; n < TN; n++) acc[m][n] += a[m] * b[n];
+```
+
+And each thread writes back the partial product ot its correpsonding tiles in C
+
+```c
+for (int m = 0; m < TM; m++) {
+    const int row = m0 + m;
+    *reinterpret_cast<float4*>(&C[row * N + n0]) =
+        make_float4(acc[m][0], acc[m][1], acc[m][2], acc[m][3]);
+    *reinterpret_cast<float4*>(&C[row * N + n1]) =
+        make_float4(acc[m][4], acc[m][5], acc[m][6], acc[m][7]);
+}
+```
+
+This kernel reported a throughput of  
+
+**Nsight Compute Analysis**
 

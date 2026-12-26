@@ -53,6 +53,19 @@ export default defineAstroPaperConfig({
       provider: "goatcounter",
       endpoint: "https://sathvik.goatcounter.com/count",
     },
+    // Posts with `draft: true` are kept out of every public listing and get a
+    // preview at /drafts/<slug>, behind a "sign in with GitHub" check that only
+    // lets `user` through. The same sign-in powers the Publish button, which
+    // commits the post live (today's date, draft flag removed) to `repo`.
+    //
+    // The check is client-side only — see DraftsConfig in src/types/config.ts.
+    // Drafts are hidden, not private: the HTML ships to GitHub Pages and the
+    // markdown sits in a public repo. Don't put anything confidential in one.
+    drafts: {
+      user: "sathvikswaminathan",
+      repo: "sathvikswaminathan/sathvikswaminathan.github.io",
+      branch: "main",
+    },
   },
   socials: [
     {

@@ -99,6 +99,21 @@ const isActive = (path: string) => {
           </a>
         </li>
         {
+          features.drafts && (
+            /* Hidden until a draft token is saved in this browser. Revealing it
+               grants nothing — /drafts runs its own check — it just keeps the
+               nav clean for everyone else. */
+            <li data-drafts-nav class="col-span-2 hidden">
+              <a
+                href={getRelativeLocaleUrl(locale, "drafts")}
+                class:list={{ "active-nav": isActive("/drafts") }}
+              >
+                {t.nav.drafts}
+              </a>
+            </li>
+          )
+        }
+        {
           features.showArchives && (
             <li class="col-span-2">
               <LinkButton
@@ -223,4 +238,8 @@ const isActive = (path: string) => {
 
   handleSkipToContent();
   document.addEventListener("astro:after-swap", handleSkipToContent);
+</script>
+
+<script>
+  import "@/scripts/draftNav";
 </script>

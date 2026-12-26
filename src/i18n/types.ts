@@ -6,6 +6,7 @@ export interface UIStrings {
     about: string;
     archives: string;
     search: string;
+    drafts: string;
   };
   post: {
     publishedAt: string;
@@ -51,6 +52,31 @@ export interface UIStrings {
 
     searchTitle: string;
     searchDesc: string;
+
+    draftsTitle: string;
+    draftsDesc: string;
+  };
+  drafts: {
+    signInTitle: string;
+    signInIntro: string;
+    tokenLabel: string;
+    tokenHelp: string;
+    createToken: string;
+    signIn: string;
+    signingIn: string;
+    signOut: string;
+    checking: string;
+    signedInAs: string;
+    errorEmpty: string;
+    errorWrongAccount: string;
+    badge: string;
+    notice: string;
+    empty: string;
+    publish: string;
+    publishing: string;
+    publishConfirm: string;
+    published: string;
+    publishFailed: string;
   };
   a11y: {
     skipToContent: string;

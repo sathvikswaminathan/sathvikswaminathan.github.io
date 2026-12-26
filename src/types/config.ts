@@ -69,6 +69,34 @@ interface FeaturesConfig {
    * Set to false to disable analytics entirely.
    */
   analytics?: AnalyticsConfig | false;
+  /**
+   * The `/drafts` area for posts marked `draft: true`.
+   * Set to false to drop drafts from the build entirely.
+   */
+  drafts?: DraftsConfig | false;
+}
+
+/**
+ * Draft previews behind a GitHub sign-in check.
+ *
+ * READ THIS BEFORE PUTTING ANYTHING SENSITIVE IN A DRAFT. The site is a static
+ * build on GitHub Pages, so draft HTML is uploaded to the public web like every
+ * other page. The sign-in check runs in the browser *after* the page has been
+ * downloaded, so anyone who knows or guesses the URL can read a draft with
+ * `curl` without ever signing in. The draft's markdown source is readable in
+ * the public repo too.
+ *
+ * What the gate actually buys you: drafts stay out of nav, listings, RSS, the
+ * sitemap and the search index, and are marked `noindex` so crawlers skip them.
+ * That keeps them out of sight — it does not keep them private.
+ */
+export interface DraftsConfig {
+  /** GitHub login allowed to view drafts and publish them, e.g. "octocat" */
+  user: string;
+  /** Repo the post files live in, as "owner/name" — the publish button commits here */
+  repo: `${string}/${string}`;
+  /** Branch the publish button commits to. Defaults to "main". */
+  branch?: string;
 }
 
 /**

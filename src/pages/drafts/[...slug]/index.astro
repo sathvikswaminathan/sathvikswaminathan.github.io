@@ -1,0 +1,116 @@
+---
+/**
+ * Full preview of a single draft, rendered through the same markdown pipeline
+ * and enhancements as a published post so what you read here is what ships.
+ *
+ * Trimmed of the things a draft has no use for: share links, comments,
+ * adjacent-post navigation and an OG image (which would leak the title to
+ * anything that scrapes the page).
+ */
+import { type CollectionEntry, getCollection, render } from "astro:content";
+import { getRelativeLocaleUrl } from "astro:i18n";
+import PostLayout from "@/layouts/PostLayout.astro";
+import Header from "@/components/Header.astro";
+import Footer from "@/components/Footer.astro";
+import Datetime from "@/components/Datetime.astro";
+import IconHash from "@/assets/icons/IconHash.svg";
+import DraftGate from "@/components/DraftGate.astro";
+import PublishDraft from "@/components/PublishDraft.astro";
+import PostScripts from "@/components/PostScripts.astro";
+import { getDraftPosts } from "@/utils/getDraftPosts";
+import { getPostSlug } from "@/utils/getPostPaths";
+import { useTranslations } from "@/i18n";
+import config from "@/config";
+
+export async function getStaticPaths() {
+  const drafts = getDraftPosts(await getCollection("posts"));
+
+  return drafts.map(post => ({
+    params: { slug: getPostSlug(post.id, post.filePath) },
+    props: { post },
+  }));
+}
+
+type Props = { post: CollectionEntry<"posts"> };
+
+const { post } = Astro.props;
+const locale = Astro.currentLocale ?? config.site.lang;
+const t = useTranslations(locale);
+
+const notFoundUrl = getRelativeLocaleUrl(locale, "404");
+if (!config.features.drafts && notFoundUrl) {
+  return Astro.rewrite(notFoundUrl);
+}
+
+const { title, description, pubDatetime, modDatetime, timezone, tags } =
+  post.data;
+
+const { Content } = await render(post);
+---
+
+<PostLayout
+  title={`${t.drafts.badge}: ${title} | ${config.site.title}`}
+  description={description}
+  pubDatetime={pubDatetime}
+  modDatetime={modDatetime}
+  noindex
+>
+  <Header />
+
+  <main id="main-content" class="app-layout mt-8" data-pagefind-ignore>
+    <DraftGate>
+      <p
+        class="border-accent bg-muted/50 mb-6 rounded-e border-s-4 p-4 text-sm"
+      >
+        <strong class="font-semibold">{t.drafts.badge}.</strong>
+        {" "}{t.drafts.notice}
+      </p>
+
+      <h1 class="text-accent inline-block text-2xl font-bold sm:text-3xl">
+        {title}
+      </h1>
+
+      <div class="my-2">
+        <Datetime {pubDatetime} {modDatetime} {timezone} size="lg" />
+      </div>
+
+      <PublishDraft {title} filePath={post.filePath} class="mt-4" />
+
+      <article
+        id="article"
+        class:list={[
+          "mt-8 w-full",
+          "app-prose max-w-app",
+          "prose-pre:bg-(--shiki-light-bg) dark:prose-pre:bg-(--shiki-dark-bg)",
+        ]}
+      >
+        <Content />
+      </article>
+
+      <hr class="my-8 border-dashed" />
+
+      {
+        /*
+        Shown as plain chips, not links: tag pages are built from published
+        posts only, so a tag unique to this draft has nowhere to point yet.
+      */
+      }
+      <ul class="mt-4 mb-8 flex flex-wrap gap-4 sm:my-8">
+        {
+          tags.map(tag => (
+            <li class="border-foreground/40 flex items-center gap-0.5 border-b-2 border-dashed text-sm opacity-80">
+              <IconHash class="size-4 opacity-80" />
+              {tag}
+            </li>
+          ))
+        }
+      </ul>
+
+      <PublishDraft {title} filePath={post.filePath} class="mb-8" />
+    </DraftGate>
+  </main>
+
+  <Footer />
+</PostLayout>
+
+<PostScripts />

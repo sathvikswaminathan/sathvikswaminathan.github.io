@@ -1,0 +1,82 @@
+---
+/**
+ * The drafts dashboard: every post marked `draft: true`, behind the sign-in
+ * check, each with a Publish button.
+ *
+ * The page itself is always built — the gate is client-side — so it is
+ * reachable by anyone who knows the URL. It is kept out of nav, the sitemap,
+ * robots.txt and the search index, and marked noindex.
+ */
+import { getCollection } from "astro:content";
+import { getRelativeLocaleUrl } from "astro:i18n";
+import Layout from "@/layouts/Layout.astro";
+import Header from "@/components/Header.astro";
+import Breadcrumb from "@/components/Breadcrumb.astro";
+import Main from "@/components/Main.astro";
+import Footer from "@/components/Footer.astro";
+import Datetime from "@/components/Datetime.astro";
+import DraftGate from "@/components/DraftGate.astro";
+import PublishDraft from "@/components/PublishDraft.astro";
+import { getDraftPosts, getDraftUrl } from "@/utils/getDraftPosts";
+import { useTranslations } from "@/i18n";
+import config from "@/config";
+
+const locale = Astro.currentLocale ?? config.site.lang;
+const t = useTranslations(locale);
+
+// Send visitors to 404 when drafts are switched off, same as the search page.
+const notFoundUrl = getRelativeLocaleUrl(locale, "404");
+if (!config.features.drafts && notFoundUrl) {
+  return Astro.rewrite(notFoundUrl);
+}
+
+const drafts = getDraftPosts(await getCollection("posts"));
+---
+
+<Layout title={`${t.pages.draftsTitle} | ${config.site.title}`} noindex>
+  <Header />
+
+  <Breadcrumb />
+
+  <Main
+    pageTitle={t.pages.draftsTitle}
+    pageDesc={t.pages.draftsDesc}
+    class="pb-8"
+  >
+    <div data-pagefind-ignore>
+      <DraftGate>
+        {
+          drafts.length === 0 ? (
+            <p class="italic">{t.drafts.empty}</p>
+          ) : (
+            <ul>
+              {drafts.map(({ id, data, filePath }) => (
+                <li class="border-border my-6 border-b pb-6 last:border-b-0">
+                  <a
+                    href={getDraftUrl(id, filePath, locale)}
+                    class="text-accent inline-block text-lg font-medium decoration-dashed underline-offset-4 hover:underline"
+                  >
+                    <h2>{data.title}</h2>
+                  </a>
+                  <Datetime
+                    pubDatetime={data.pubDatetime}
+                    modDatetime={data.modDatetime}
+                    timezone={data.timezone}
+                  />
+                  <p class="mt-1">{data.description}</p>
+                  <PublishDraft
+                    title={data.title}
+                    filePath={filePath}
+                    class="mt-3"
+                  />
+                </li>
+              ))}
+            </ul>
+          )
+        }
+      </DraftGate>
+    </div>
+  </Main>
+
+  <Footer />
+</Layout>

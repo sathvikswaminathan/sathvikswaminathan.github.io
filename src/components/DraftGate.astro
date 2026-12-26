@@ -1,0 +1,119 @@
+---
+/**
+ * Wraps the `/drafts` pages in a GitHub sign-in check.
+ *
+ * The slotted content is rendered into the HTML as normal and merely hidden
+ * until the check passes — it has already been served by then. This keeps
+ * drafts out of sight, not out of reach; see DraftsConfig in
+ * src/types/config.ts before putting anything sensitive in a draft.
+ */
+import { useTranslations } from "@/i18n";
+import config from "@/config";
+
+const drafts = config.features.drafts;
+if (!drafts) {
+  throw new Error("DraftGate rendered while the drafts feature is disabled.");
+}
+
+const t = useTranslations(Astro.currentLocale ?? config.site.lang);
+
+// Handed to the client script as JSON so the strings stay translatable without
+// turning every one of them into a data attribute.
+const strings = t.drafts;
+---
+
+<div data-draft-root data-draft-user={drafts.user}>
+  <script
+    type="application/json"
+    data-draft-strings
+    is:inline
+    set:html={JSON.stringify(strings)}
+  />
+
+  <p data-draft-loading hidden class="text-muted-foreground my-8 italic">
+    {t.drafts.checking}
+  </p>
+
+  <noscript>
+    <p class="border-border my-8 rounded border border-dashed p-4">
+      {t.drafts.signInTitle} — this needs JavaScript.
+    </p>
+  </noscript>
+
+  <section
+    data-draft-gate
+    hidden
+    aria-labelledby="draft-signin-heading"
+    class="border-border my-8 max-w-prose rounded border border-dashed p-5"
+  >
+    <h2 id="draft-signin-heading" class="text-lg font-semibold">
+      {t.drafts.signInTitle}
+    </h2>
+    <p class="text-muted-foreground mt-2 text-sm">{t.drafts.signInIntro}</p>
+
+    <form data-draft-form class="mt-4 flex flex-col gap-3">
+      <label class="flex flex-col gap-1 text-sm font-medium">
+        {t.drafts.tokenLabel}
+        <input
+          data-draft-token
+          type="password"
+          name="token"
+          autocomplete="off"
+          spellcheck="false"
+          placeholder="ghp_..."
+          class="border-border bg-background focus-outline rounded border px-3 py-2 font-mono text-sm font-normal"
+        />
+      </label>
+
+      <p
+        data-draft-error
+        hidden
+        role="alert"
+        class="text-sm text-red-700 dark:text-red-400"
+      >
+      </p>
+
+      <div class="flex flex-wrap items-center gap-4">
+        <button
+          data-draft-submit
+          type="submit"
+          class="bg-accent text-accent-foreground focus-outline rounded px-4 py-2 text-sm font-medium"
+        >
+          {t.drafts.signIn}
+        </button>
+        <a
+          data-draft-create-token
+          href="https://github.com/settings/tokens/new"
+          target="_blank"
+          rel="noopener noreferrer"
+          class="text-accent text-sm decoration-dashed underline-offset-4 hover:underline"
+        >
+          {t.drafts.createToken}
+        </a>
+      </div>
+
+      <p class="text-muted-foreground mt-1 text-xs">{t.drafts.tokenHelp}</p>
+    </form>
+  </section>
+
+  <div data-draft-content hidden>
+    <div
+      class="text-muted-foreground mb-6 flex flex-wrap items-center gap-x-3 gap-y-1 text-sm"
+    >
+      <span data-draft-identity></span>
+      <button
+        data-draft-signout
+        type="button"
+        class="text-accent focus-outline decoration-dashed underline-offset-4 hover:underline"
+      >
+        {t.drafts.signOut}
+      </button>
+    </div>
+
+    <slot />
+  </div>
+</div>
+
+<script>
+  import "@/scripts/draftGate";
+</script>

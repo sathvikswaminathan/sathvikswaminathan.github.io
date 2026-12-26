@@ -27,7 +27,11 @@ export default defineConfig({
     mdx(),
     sitemap({
       filter: page =>
-        config.features?.showArchives !== false || !page.endsWith("/archives/"),
+        // Drafts are unlisted: keep them out of the sitemap so crawlers that
+        // honour it never learn the URLs exist.
+        !/\/drafts(\/|$)/.test(new URL(page).pathname) &&
+        (config.features?.showArchives !== false ||
+          !page.endsWith("/archives/")),
     }),
   ],
   i18n: {

@@ -1,0 +1,56 @@
+---
+/**
+ * "Publish" control for a draft.
+ *
+ * Commits the post's markdown back to the repo with `draft` removed and
+ * `pubDatetime` set to the moment you click, so the post is dated the day it
+ * goes public. The push kicks off the usual Pages deploy.
+ *
+ * Only useful inside <DraftGate>, which is where the token comes from.
+ */
+import { useTranslations } from "@/i18n";
+import config from "@/config";
+
+type Props = {
+  title: string;
+  /** Repo-relative path from the collection entry, e.g. "src/content/posts/x.md" */
+  filePath: string | undefined;
+  class?: string;
+};
+
+const { title, filePath, class: className } = Astro.props;
+
+const drafts = config.features.drafts;
+const t = useTranslations(Astro.currentLocale ?? config.site.lang);
+
+// Without a file path there is nothing to commit, so render nothing at all.
+const canPublish = Boolean(drafts) && Boolean(filePath);
+const repo = drafts ? drafts.repo : "";
+const branch = (drafts ? drafts.branch : undefined) ?? "main";
+---
+
+{
+  canPublish && (
+    <div
+      class:list={["flex flex-wrap items-center gap-x-3 gap-y-1", className]}
+    >
+      <button
+        data-draft-publish
+        data-repo={repo}
+        data-branch={branch}
+        data-path={filePath}
+        data-title={title}
+        type="button"
+        class="bg-accent text-accent-foreground focus-outline rounded px-3 py-1.5 text-sm font-medium"
+      >
+        {t.drafts.publish}
+      </button>
+      <p
+        data-draft-publish-status
+        hidden
+        role="status"
+        class="text-muted-foreground text-sm data-[state=error]:text-red-700 dark:data-[state=error]:text-red-400"
+      />
+    </div>
+  )
+}
