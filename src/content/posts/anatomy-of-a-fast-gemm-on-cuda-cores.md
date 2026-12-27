@@ -1484,7 +1484,7 @@ This kernel reports a throughput of 4.27 TFLOP/s, 96.17% of cuBLAS.
 
 #### Comparison with cuBLAS
 
-With the global latency hidden, it is worth lining this kernel up against the baseline to see what is left.
+Below are the counters where our kernel lacks against cuBLAS
 
 | Metric                                                        | + double buffered | cuBLAS   |
 | ------------------------------------------------------------- | ----------------- | -------- |
@@ -1495,7 +1495,7 @@ With the global latency hidden, it is worth lining this kernel up against the ba
 | `smsp__warp_issue_stalled_mio_throttle`                       | 7.05%             | 2.07%    |
 | `smsp__warp_issue_stalled_short_scoreboard`                   | 3.74%             | 0.34%    |
 
-The gap is 3.21 points of FMA pipe utilization, and the two stalls that account for it both point at the memory pipe rather than the math pipe. `mio_throttle` is 7.05% here against 2.07% for cuBLAS, and `short_scoreboard` is 3.74% against 0.34% — our warps spend more time queued behind shared-memory requests and waiting on their results. cuBLAS converts that reclaimed issue bandwidth straight into `math_pipe_throttle`, which is _higher_ for it, at 31.58% versus 27.47%: the only thing its warps are left waiting on is the FMA pipe itself, which is the stall you want when you are near peak.
+`mio_throttle` is 7.05% here against 2.07% for cuBLAS, and `short_scoreboard` is 3.74% against 0.34% — our warps spend more time queued behind shared-memory requests and waiting on their results. cuBLAS converts that reclaimed issue bandwidth straight into `math_pipe_throttle`.
 
 Next, we will use autotuning to check whether other tile shapes and sizes can close the remaining gap with cuBLAS.
 
