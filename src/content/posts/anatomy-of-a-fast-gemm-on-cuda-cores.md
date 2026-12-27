@@ -1393,9 +1393,9 @@ Next, we will look at how shared-memory double buffering helps overlap the laten
 
 ### SMEM Double Buffering
 
-`long_scoreboard` is the stall this kernel goes after: warps sitting on the global loads that fill the next `BK` slice. The loads are unavoidable, but the waiting is not, provided the next slice is already in flight while the current one is still being multiplied.
+The stall this kernel targets is `long_scoreboard`, i.e. warps waiting on the global loads that fill the next `BK` slice by ensuring the next slice is already in flight while the current one is still being multiplied.
 
-That costs a second shared-memory buffer. One buffer holds the slice the CTA is computing on, the other receives the slice it will compute on next, and the loop alternates between them. Each iteration issues the global load for the next slice first and runs the current slice's FMAs behind it, so the trip to global memory is paid underneath useful work instead of in front of it.
+This costs a second shared-memory buffer. One buffer holds the slice the CTA is computing on, the other receives the slice it will compute on next. Each iteration issues the global load for the next slice first and runs the current slice's FMAs behind it, so the latency to global memory overlaps with useful work instead of blocking it.
 
 Three helpers carry the three steps: global to registers, registers to shared memory, and the register-tile outer product that consumes a buffer.
 
