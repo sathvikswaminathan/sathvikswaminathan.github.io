@@ -1268,7 +1268,7 @@ Each quarter-warp now reads across all 32 banks, with no load conflicts:
 |   6 |   6 |          24 |          24 |
 |   7 |   7 |          28 |          28 |
 
-The `b` register tile now holds two `float4`s that are 64 `float4`s apart instead of adjacent ones. The thread's 8 outputs therefore no longer correspond to 8 contiguous columns, so the epilogue has to write `acc` back to the matching columns of `C`:
+The `b` register tile now holds two `float4`s that are 64 `float`s apart instead of adjacent ones. The thread's 8 outputs therefore no longer correspond to 8 contiguous columns, so the epilogue has to write `acc` back to the matching columns of `C`:
 
 ```c
   for (int m = 0; m < TM; m++) {
@@ -1385,3 +1385,92 @@ FMA pipe utilization falls from 85.23% to 81.60%, tracking the drop in issue slo
 Next, we will look at how shared-memory double buffering helps overlap the latency to global memory.
 
 ### SMEM Double Buffering
+
+`long_scoreboard` is the stall this kernel goes after: warps sitting on the global loads that fill the next `BK` slice. The loads are unavoidable, but the waiting is not, provided the next slice is already in flight while the current one is still being multiplied.
+
+That costs a second shared-memory buffer. One buffer holds the slice the CTA is computing on, the other receives the slice it will compute on next, and the loop alternates between them. Each iteration issues the global load for the next slice first and runs the current slice's FMAs behind it, so the trip to global memory is paid underneath useful work instead of in front of it.
+
+Three helpers carry the three steps: global to registers, registers to shared memory, and the register-tile outer product that consumes a buffer.
+
+```c
+  // Global -> registers. Issued early; the float4s stay live across a whole
+  // compute_tile, which is the 8 registers this kernel is betting on.
+  auto load_tile = [&](int k0, float4& a4, float4& b4) {
+    a4 = *reinterpret_cast<const float4*>(&A[a_row * K + k0 + a_col]);
+    b4 = *reinterpret_cast<const float4*>(&B[(k0 + b_row) * N + b_col]);
+  };
+
+  // Registers -> shared, A transposed on the way in.
+  auto store_tile = [&](int buf, float4 a4, float4 b4) {
+    As[buf][a_col + 0][a_row] = a4.x;
+    As[buf][a_col + 1][a_row] = a4.y;
+    As[buf][a_col + 2][a_row] = a4.z;
+    As[buf][a_col + 3][a_row] = a4.w;
+    *reinterpret_cast<float4*>(&Bs[buf][b_row][b_col]) = b4;
+  };
+
+  // Byte-for-byte 04's inner loop, only indexed by buffer. Every call site
+  // passes a literal, so `buf` folds away and the addressing costs nothing.
+  auto compute_tile = [&](int buf) {
+#pragma unroll
+    for (int k = 0; k < BK; k++) {
+      *reinterpret_cast<float4*>(&a[0]) =
+          *reinterpret_cast<float4*>(&As[buf][k][ty * TM]);
+      *reinterpret_cast<float4*>(&a[4]) =
+          *reinterpret_cast<float4*>(&As[buf][k][ty * TM + 4]);
+      *reinterpret_cast<float4*>(&b[0]) =
+          *reinterpret_cast<float4*>(&Bs[buf][k][n0]);
+      *reinterpret_cast<float4*>(&b[4]) =
+          *reinterpret_cast<float4*>(&Bs[buf][k][n1]);
+
+#pragma unroll
+      for (int m = 0; m < TM; m++)
+#pragma unroll
+        for (int n = 0; n < TN; n++) acc[m][n] += a[m] * b[n];
+    }
+  };
+```
+
+The prologue fills buffer 0 with slice 0, so the loop can start with a buffer that is already published to the CTA:
+
+```c
+  float4 a4, b4;
+  load_tile(0, a4, b4);
+  store_tile(0, a4, b4);
+  __syncthreads();
+```
+
+The main loop then overlaps the global latency of the next slice with the compute of the current one:
+
+```c
+  int buf = 0;
+  for (int k0 = BK; k0 < K; k0 += BK) {
+    load_tile(k0, a4, b4);        // prefetch the next tile
+    compute_tile(buf);            // use the current one
+    store_tile(buf ^ 1, a4, b4);  // must be the OTHER buffer
+    __syncthreads();
+    buf ^= 1;
+  }
+  compute_tile(buf);              // last tile
+```
+
+This kernel reports a throughput of 4.27 TFLOP/s, 96.17% of cuBLAS.
+
+**Nsight Compute Analysis**
+
+| Metric                                                        | conflict-free `B` | + double buffered |
+| ------------------------------------------------------------- | ----------------- | ----------------- |
+| TFLOP/s                                                       | 3.85              | **4.27**          |
+| issue slot efficiency (FMA warp inst / issue slot)            | 0.84              | 0.93              |
+| `sm__pipe_fma_cycles_active.avg.pct_of_peak_sustained_active` | 85.23%            | 94.73%            |
+| `smsp__warp_issue_stalled_long_scoreboard`                    | 12.54%            | 0.03%             |
+| `l1tex__data_bank_conflicts_pipe_lsu_mem_shared_op_ld.sum`    | 0                 | 63,813            |
+| `l1tex__data_bank_conflicts_pipe_lsu_mem_shared_op_st.sum`    | 0                 | 38,781            |
+| `l1tex__data_pipe_lsu_wavefronts.sum`                         | 523,778,214       | 522,317,704       |
+| `launch__registers_per_thread`                                | 125               | 126               |
+| `launch__shared_mem_per_block_static`                         | 8,320 B           | 16,640 B          |
+
+`long_scoreboard` falls from 12.54% to 0.03%, which raises `sm__pipe_fma_cycles_active.avg.pct_of_peak_sustained_active` from 85.23% to 94.73% and issue slot efficiency from 0.84 to 0.93. Holding two slices at once doubles `launch__shared_mem_per_block_static` from 8,320 to 16,640 bytes, but that costs no occupancy, as it is bound by the register cost here.
+
+> However, this kernel did give rise to bank conflicts, which were previously 0: 63,813 on loads and 38,781 on stores. Since the layouts for `A` and `B` have already been fixed, I suspected it could be due to the overlap of `load_tile` and `store_tile`. I added a `__syncthreads()` after `compute_tile(buf)`, but this did not eliminate the conflicts. I did not chase this further because the additional wavefronts it causes are under 1%, and the cycles that eliminating those conflicts can save are less than 0.1%. But it does sound like an interesting result to investigate, as the source of these conflicts is not obvious to me.
+

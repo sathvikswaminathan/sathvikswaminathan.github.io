@@ -138,6 +138,6 @@ void launch(int M, int N, int K, const float* A, const float* B, float* C) {
 }  // namespace a_transpose
 
 // order, name, section, shape, align, launcher
-REGISTER_KERNEL(20, "a_transpose_no_conflicts", "Removed store conflicts to A transpose",
+REGISTER_KERNEL(30, "a_transpose_no_conflicts", "Removed store conflicts to A transpose",
                 "128x128x8 CTA, 8x8 out/thread, As[k][m]", 128,
                 a_transpose_no_conflicts::launch);

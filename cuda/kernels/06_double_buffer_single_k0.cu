@@ -89,7 +89,7 @@
 // longer fit.
 #include "../harness.cuh"
 
-namespace double_buffer {
+namespace double_buffer_single_k0 {
 
 constexpr int BM = 128, BN = 128, BK = 8;
 constexpr int TM = 8, TN = 8;
@@ -171,31 +171,20 @@ kernel(int M, int N, int K, const float* __restrict__ A,
   store_tile(0, a4, b4);
   __syncthreads();
 
-  // The loop is unrolled by two so the buffer index is a literal rather than a
-  // flipping variable -- one fewer live register, and no dynamic shared
-  // addressing, which matters at 125 of 128. K is a multiple of 128 (align),
-  // so K/BK is always even and the two-phase body always lands cleanly.
-  //
-  // Iteration k0 computes the tile *before* k0 and prefetches the one at k0,
-  // so the compute sits between the LDG and its consumer.
-  for (int k0 = BK; k0 < K; k0 += 2 * BK) {
-    load_tile(k0, a4, b4);
-    compute_tile(0);
-    store_tile(1, a4, b4);
-    // The only barrier per tile. Buffer 0 is not touched again until after
-    // this, so no second sync is needed to protect it.
-    __syncthreads();
+  // Double-buffered main loop. Each iteration computes the tile *before* k0
+  // from one buffer while prefetching the tile at k0, so compute_tile sits
+  // between the global load (LDG) and its first use in store_tile. That hides
+  // the global memory latency behind the FFMAs.
 
-    if (k0 + BK < K) {
-      load_tile(k0 + BK, a4, b4);
-      compute_tile(1);
-      store_tile(0, a4, b4);
-      __syncthreads();
-    } else {
-      // Last tile: nothing left to prefetch, nothing left to protect.
-      compute_tile(1);
-    }
+  int buf = 0;
+  for (int k0 = BK; k0 < K; k0 += BK) {
+    load_tile(k0, a4, b4);        // prefetch the next tile
+    compute_tile(buf);            // use the current one
+    store_tile(buf ^ 1, a4, b4);  // must be the OTHER buffer
+    __syncthreads();
+    buf ^= 1;
   }
+  compute_tile(buf);              // last tile
 
   // Epilogue, unchanged from 04: 16 sectors per 512 B request, 100%.
 #pragma unroll
@@ -218,9 +207,6 @@ void launch(int M, int N, int K, const float* A, const float* B, float* C) {
 }  // namespace double_buffer
 
 // order, name, section, shape, align, launcher
-REGISTER_KERNEL(60, "double_buffer", "Double Buffering",
+REGISTER_KERNEL(60, "double_buffer_single_k0", "Double Buffering with single k0 per iter",
                 "128x128x8 CTA, 2 SMEM buffers, 2 CTA/SM", 128,
-                double_buffer::launch<2>);
-REGISTER_KERNEL(61, "double_buffer_1cta", "Double Buffering (sweep)",
-                "128x128x8 CTA, 2 SMEM buffers, 1 CTA/SM", 128,
-                double_buffer::launch<1>);
+                double_buffer_single_k0::launch<2>);
