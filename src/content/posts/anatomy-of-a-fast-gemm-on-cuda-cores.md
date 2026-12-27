@@ -1438,7 +1438,7 @@ Three helpers carry the three steps: global to registers, registers to shared me
   };
 ```
 
-The prologue fills buffer 0 with slice 0, so the loop can start with a buffer that is already published to the CTA:
+The prologue fills buffer 0 with slice 0
 
 ```c
   float4 a4, b4;
