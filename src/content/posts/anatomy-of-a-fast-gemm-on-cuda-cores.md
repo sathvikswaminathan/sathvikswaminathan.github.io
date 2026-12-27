@@ -896,9 +896,16 @@ We evaluate each kernel by adding the optimizations described above one at a tim
 
 - Kernels are compiled with nvcc -O3
 
+- The T4's theoretical FP32 peak at 900 MHz is 4.608 TFLOPS.
+```
+40 SMs × 64 FP32 lanes per SM × 2 FLOPs per FMA × 0.9 GHz
+= 2,560 lanes × 2 × 0.9 × 10⁹
+= 4.608 × 10¹² FLOPs/sec
+```
+
 ### cuBLAS -- The Baseline
 
-Every kernel below is measured against cuBLAS on the same matrix and same clock. It reaches 4.44 TFLOP/s.
+Every kernel below is measured against cuBLAS on the same matrix and same clock. It reaches 4.44 TFLOP/s, 96.35% of the theoretical peak.
 
 ### Inner Product
 
@@ -1473,4 +1480,24 @@ This kernel reports a throughput of 4.27 TFLOP/s, 96.17% of cuBLAS.
 `long_scoreboard` falls from 12.54% to 0.03%, which raises `sm__pipe_fma_cycles_active.avg.pct_of_peak_sustained_active` from 85.23% to 94.73% and issue slot efficiency from 0.84 to 0.93. Holding two slices at once doubles `launch__shared_mem_per_block_static` from 8,320 to 16,640 bytes, but that costs no occupancy, as it is bound by the register cost here.
 
 > However, this kernel did give rise to bank conflicts, which were previously 0: 63,813 on loads and 38,781 on stores. Since the layouts for `A` and `B` have already been fixed, I suspected it could be due to the overlap of `load_tile` and `store_tile`. I added a `__syncthreads()` after `compute_tile(buf)`, but this did not eliminate the conflicts. I did not chase this further because the additional wavefronts it causes are under 1%, and the cycles that eliminating those conflicts can save are less than 0.1%. But it does sound like an interesting result to investigate, as the source of these conflicts is not obvious to me.
+
+
+#### Comparison with cuBLAS
+
+With the global latency hidden, it is worth lining this kernel up against the baseline to see what is left.
+
+| Metric                                                        | + double buffered | cuBLAS   |
+| ------------------------------------------------------------- | ----------------- | -------- |
+| TFLOP/s                                                       | 4.27              | **4.44** |
+| issue slot efficiency                                         | 0.93              | 0.96     |
+| `sm__pipe_fma_cycles_active.avg.pct_of_peak_sustained_active` | 94.73%            | 97.94%   |
+| `smsp__warp_issue_stalled_math_pipe_throttle`                 | 27.47%            | 31.58%   |
+| `smsp__warp_issue_stalled_mio_throttle`                       | 7.05%             | 2.07%    |
+| `smsp__warp_issue_stalled_short_scoreboard`                   | 3.74%             | 0.34%    |
+
+The gap is 3.21 points of FMA pipe utilization, and the two stalls that account for it both point at the memory pipe rather than the math pipe. `mio_throttle` is 7.05% here against 2.07% for cuBLAS, and `short_scoreboard` is 3.74% against 0.34% — our warps spend more time queued behind shared-memory requests and waiting on their results. cuBLAS converts that reclaimed issue bandwidth straight into `math_pipe_throttle`, which is _higher_ for it, at 31.58% versus 27.47%: the only thing its warps are left waiting on is the FMA pipe itself, which is the stall you want when you are near peak.
+
+Next, we will use autotuning to check whether other tile shapes and sizes can close the remaining gap with cuBLAS.
+
+### Autotuning
 
