@@ -1547,6 +1547,19 @@ To avoid bank conflicts on `A` and `B`:
   const int m1 = ty * 4 + BM / 2;
 ```
 
+```c
+  for (int k = 0; k < BK; k++) {
+    *reinterpret_cast<float4*>(&a[0]) =
+        *reinterpret_cast<float4*>(&As[buf][k][m0]);
+    *reinterpret_cast<float4*>(&a[4]) =
+        *reinterpret_cast<float4*>(&As[buf][k][m1]);
+    *reinterpret_cast<float4*>(&b[0]) =
+        *reinterpret_cast<float4*>(&Bs[buf][k][n0]);
+    *reinterpret_cast<float4*>(&b[4]) =
+        *reinterpret_cast<float4*>(&Bs[buf][k][n1]);
+  }
+```
+
 And finally, since each of the threads loads different values of `A` and `B`, they will be computing different indices of `C`:
 
 ```c
@@ -1564,3 +1577,15 @@ And finally, since each of the threads loads different values of `A` and `B`, th
 This kernel reports a throughput of 4.39 TFLOP/s.
 
 **Nsight Compute Analysis**
+
+| Metric                                                                   | double buffered | + pairs layout |
+| ------------------------------------------------------------------------ | --------------- | -------------- |
+| TFLOP/s                                                                  | 4.27            | **4.39**       |
+| issue slot efficiency                                                    | 0.93            | 0.96           |
+| `l1tex__data_pipe_lsu_wavefronts_mem_shared_op_ld.sum`                   | 402,716,997     | 268,479,454    |
+| Wavefronts per SMEM load                                                 | 3               | 2              |
+| `tpc__l1tex_data_pipe_lsu_wavefronts.avg.pct_of_peak_sustained_elapsed`  | 90.20%          | 69.03%         |
+
+The pairs layout lowers the wavefronts per SMEM load to 2, matching cuBLAS, which in turn raises the issue slot efficiency to 96%.
+
+### Eliminating additional FMA pipe instructions
