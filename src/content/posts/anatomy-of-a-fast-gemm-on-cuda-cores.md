@@ -1513,7 +1513,7 @@ The wavefronts per load is computed as `l1tex__data_pipe_lsu_wavefronts_mem_shar
 
 We will address both these observations in the next sections.
 
-### Revisitng Warp Tiling -- Modifying Lane Layout
+### Revisitng Warp Tiling -- Pairs Layout
 
 The forum discussions exposed that when a warp issues a vectorized load to shared memory, data is shared only across groups of four threads within that warp. This means it is not sufficient to minimize the unique data a shared-memory load pulls across the 32 threads of a warp, which is what the earlier warp tiling section did; we also need to minimize it across groups of 4 contiguous threads (tid 0..3, tid 4..7, and so on). We can stick with warp tiling, since it minimizes the number of unique values required across the whole warp, but we now also need to make sure that groups of 4 contiguous lanes within the warp access the least unique data from `A` and `B`.
 
@@ -1521,3 +1521,46 @@ This is exactly what the MAXAS layout achieves, also called the pairs layout, wh
 
 ![Two 4 by 8 lane grids side by side, rows labelled A0 to A3 and columns labelled B0 to B7, each cell holding one of the 32 lane IDs of a warp. Under standard warp tiling the lanes are assigned row-major, so lanes 0 to 3 sit in a single row and need 1 unique A operand and 4 unique B operands. Under the MAXAS pairs layout the lanes are assigned down each column in pairs, so lanes 0 to 3 occupy a compact 2 by 2 region and need 2 unique A operands and 2 unique B operands](./lane-layouts.png)
 
+This also makes a warp load more values of `A` and fewer values of `B` from shared memory than in the previous sections. Loading `A` with the same technique therefore runs into the risk of bank conflicts that `B` ran into earlier, and we will have to spread `A`'s data across all 32 banks as well.
+
+The modification required to `tx` and `ty` to map to the pairs layout:
+
+```c
+  const int tx = ((tid >> 1) & 7) | ((tid >> 7) << 3);  // 0..15
+  const int ty = (tid & 1) | (((tid >> 4) & 7) << 1);   // 0..15
+```
+For example, threads 0–3 map to:
+
+| tid | tx (B) | ty (A) |
+| --: | -----: | -----: |
+|   0 |      0 |      0 |
+|   1 |      0 |      1 |
+|   2 |      1 |      0 |
+|   3 |      1 |      1 |
+
+To avoid bank conflicts on `A` and `B`:
+
+```c
+  const int n0 = tx * 4;
+  const int n1 = tx * 4 + BN / 2;
+  const int m0 = ty * 4;
+  const int m1 = ty * 4 + BM / 2;
+```
+
+And finally, since each of the threads loads different values of `A` and `B`, they will be computing different indices of `C`:
+
+```c
+  // Epilogue. acc rows 0-3 belong at m0, rows 4-7 at m1.
+#pragma unroll
+  for (int m = 0; m < TM; m++) {
+    const int row = m < TM / 2 ? m0 + m : m1 + m - TM / 2;
+    *reinterpret_cast<float4*>(&C[row * N + n0]) =
+        make_float4(acc[m][0], acc[m][1], acc[m][2], acc[m][3]);
+    *reinterpret_cast<float4*>(&C[row * N + n1]) =
+        make_float4(acc[m][4], acc[m][5], acc[m][6], acc[m][7]);
+  }
+```
+
+This kernel reports a throughput of 4.39 TFLOP/s.
+
+**Nsight Compute Analysis**
