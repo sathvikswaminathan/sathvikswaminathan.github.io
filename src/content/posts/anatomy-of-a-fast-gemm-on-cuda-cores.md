@@ -1300,6 +1300,7 @@ This kernel reports a throughput of 3.85 TFLOP/s.
 | `l1tex__data_bank_conflicts_pipe_lsu_mem_shared_op_ld.sum`    | 268,435,456 | 0                   |
 | `l1tex__data_pipe_lsu_wavefronts_mem_shared_op_ld.sum`        | 671,088,640 | 402,653,184         |
 | `smsp__inst_executed_op_shared_ld.sum`                        | 134,217,728 | 134,217,728         |
+| Wavefronts per SMEM load                                      | 5           | 3                   |
 | `l1tex__throughput.avg.pct_of_peak_sustained_elapsed`         | 97.83%      | 81.50%              |
 | `smsp__warp_issue_stalled_mio_throttle`                       | 35.48%      | 6.00%               |
 | `smsp__warp_issue_stalled_short_scoreboard`                   | 6.40%       | 1.76%               |
@@ -1313,7 +1314,7 @@ The wavefront row shows the mechanism directly. The number of shared-load _instr
 
 Among the issue stalls, `math_pipe_throttle` and `not_selected` are now the highest, which is a healthy sign: the FMA pipe is busy, and there are more ready warps than issue slots. The next largest stall is `long_scoreboard` at 12.54%, i.e. warps waiting on the global loads of each BK slice. One way to reduce it is to double-buffer the BK slices from global into shared memory, so that loading the next slice overlaps with computing on the current one.
 
-Before doing that, I want to test the effect of warp tiling. Warp tiling groups each warp's threads so they share more of the same data, so the warp needs fewer different values from shared memory at each step, with more of each value broadcast across lanes. However, this kernel has already eliminated its bank conflicts.
+Before doing that, I want to test the effect of warp tiling and see if it offers any improvement given that this kernel has already eliminated bank conflicts. Warp tiling groups each warp's threads so that they share more of the same data, so the warp needs fewer distinct values from shared memory at each step, which minimizes the wavefronts required per load to shared memory.
 
 ### Warp Tiling
 
@@ -1380,14 +1381,21 @@ This kernel reports a throughput of 3.69 TFLOP/s, slightly below the previous ke
 
 | Metric                                                        | conflict-free | warp tiled |
 | ------------------------------------------------------------- | ------------- | ---------- |
-| TFLOP/s                                                       | **3.85**      | 3.69       |
-| issue slot efficiency                                         | 0.84          | 0.80       |
-| `sm__pipe_fma_cycles_active.avg.pct_of_peak_sustained_active` | 85.23%        | 81.60%     |
-| `smsp__warp_issue_stalled_barrier`                            | 6.83%         | 9.43%      |
-| `smsp__warp_issue_stalled_mio_throttle`                       | 6.00%         | 9.25%      |
-| `smsp__warp_issue_stalled_math_pipe_throttle`                 | 23.95%        | 21.42%     |
+| TFLOP/s                                                       | **3.85**      | 3.69        |
+| issue slot efficiency                                         | 0.84          | 0.80        |
+| `sm__pipe_fma_cycles_active.avg.pct_of_peak_sustained_active` | 85.23%        | 81.60%      |
+| `l1tex__data_pipe_lsu_wavefronts_mem_shared_op_ld.sum`        | 402,653,184   | 402,653,184 |
+| `smsp__inst_executed_op_shared_ld.sum`                        | 134,217,728   | 134,217,728 |
+| Wavefronts per SMEM load                                      | 3             | 3           |
+| `smsp__warp_issue_stalled_barrier`                            | 6.83%         | 9.43%       |
+| `smsp__warp_issue_stalled_mio_throttle`                       | 6.00%         | 9.25%       |
+| `smsp__warp_issue_stalled_math_pipe_throttle`                 | 23.95%        | 21.42%      |
 
-FMA pipe utilization falls from 85.23% to 81.60%, tracking the drop in issue slot efficiency from 84% to 80%. The two stalls that grew are `mio_throttle`, from 6.00% to 9.25%, and `barrier`, from 6.83% to 9.43%. A plausible reading is that remapping which lane owns which rows and columns changed the order in which shared-memory requests arrive, so some warps sat longer in the MIO queue — and because every warp has to meet at the same `__syncthreads()`, that queuing delay shows up again as time spent waiting at the barrier. This kernel had already eliminated its bank conflicts, so warp tiling had no conflict traffic left to remove and only the reordering cost remained.
+Warp tiling did not change the wavefronts per load to shared memory, which stay at 3.
+
+> This technique requires a change in the way it assigns the lane layout to minimize the wavefronts per load to shared memory when the loads are vectorized and not scalar. This will be discussed in a later section.
+
+FMA pipe utilization falls from 85.23% to 81.60%, tracking the drop in issue slot efficiency from 84% to 80%. The two stalls that grew are `mio_throttle`, from 6.00% to 9.25%, and `barrier`, from 6.83% to 9.43%. A plausible reading is that remapping which lane owns which rows and columns changed the order in which shared-memory requests arrive, so some warps sat longer in the MIO queue, and because every warp has to meet at the same `__syncthreads()`, that queuing delay shows up again as time spent waiting at the barrier.
 
 Next, we will look at how shared-memory double buffering helps overlap the latency to global memory.
 
@@ -1484,20 +1492,32 @@ This kernel reports a throughput of 4.27 TFLOP/s, 96.17% of cuBLAS.
 
 #### Comparison with cuBLAS
 
-Below are the counters where our kernel lacks against cuBLAS
+| Metric                                                        | + double buffered | cuBLAS        |
+| ------------------------------------------------------------- | ----------------- | ------------- |
+| TFLOP/s                                                       | 4.27              | **4.44**      |
+| issue slot efficiency                                         | 0.93              | 0.96          |
+| `l1tex__data_pipe_lsu_wavefronts_mem_shared_op_ld.sum`        | 402,716,997       | 269,348,760   |
+| `smsp__inst_executed_op_shared_ld.sum`                        | 134,217,728       | 134,905,856   |
+| Wavefronts per SMEM load                                      | 3                 | 2             |
+| `smsp__inst_executed_pipe_fma.sum`                            | 2,160,140,288     | 2,148,089,856 |
+| `sm__pipe_fma_cycles_active.avg.pct_of_peak_sustained_active` | 94.73%            | 97.94%        |
+| `smsp__warp_issue_stalled_math_pipe_throttle`                 | 27.47%            | 31.58%        |
+| `smsp__warp_issue_stalled_mio_throttle`                       | 7.05%             | 2.07%         |
+| `smsp__warp_issue_stalled_short_scoreboard`                   | 3.74%             | 0.34%         |
 
-| Metric                                                        | + double buffered | cuBLAS   |
-| ------------------------------------------------------------- | ----------------- | -------- |
-| TFLOP/s                                                       | 4.27              | **4.44** |
-| issue slot efficiency                                         | 0.93              | 0.96     |
-| `sm__pipe_fma_cycles_active.avg.pct_of_peak_sustained_active` | 94.73%            | 97.94%   |
-| `smsp__warp_issue_stalled_math_pipe_throttle`                 | 27.47%            | 31.58%   |
-| `smsp__warp_issue_stalled_mio_throttle`                       | 7.05%             | 2.07%    |
-| `smsp__warp_issue_stalled_short_scoreboard`                   | 3.74%             | 0.34%    |
+The wavefronts per load is computed as `l1tex__data_pipe_lsu_wavefronts_mem_shared_op_ld.sum` (the wavefronts for shared loads) ÷ `smsp__inst_executed_op_shared_ld.sum` (the shared load instructions).
 
-`mio_throttle` is 7.05% here against 2.07% for cuBLAS, and `short_scoreboard` is 3.74% against 0.34% — our warps spend more time queued behind shared-memory requests and waiting on their results. cuBLAS converts that reclaimed issue bandwidth straight into `math_pipe_throttle`.
+- Our kernel experiences higher `mio_throttle` and `short_scoreboard` than the cuBLAS kernel. The source of this seems to be that our kernel incurs 3 wavefronts per load to shared memory, whereas cuBLAS only incurs 2. This indicates that in the cuBLAS kernel, the loads within a warp are combined such that they can be served in fewer wavefronts. We introduced warp tiling earlier in our kernel to address exactly this issue. However, it looks like for vectorized loads, data can be broadcast only among a group of 4 threads and not all 32 threads, as is the case for scalar loads. This is not officially documented, but there have been [discussions on forums](https://forums.developer.nvidia.com/t/how-to-calculate-the-bank-conflicts/374947) that expose this behaviour.
 
-Next, we will use autotuning to check whether other tile shapes and sizes can close the remaining gap with cuBLAS.
+- Our kernel also executes more instructions through the FMA pipe than cuBLAS. Since for given matrix dimensions the number of FMA instructions is more or less fixed, there are instructions other than FMAs being executed on the FMA pipe by our kernel.
 
-### Autotuning
+We will address both these observations in the next sections.
+
+### Revisitng Warp Tiling -- Modifying Lane Layout
+
+The forum discussions exposed that when a warp issues a vectorized load to shared memory, data is shared only across groups of four threads within that warp. This means it is not sufficient to minimize the unique data a shared-memory load pulls across the 32 threads of a warp, which is what the earlier warp tiling section did; we also need to minimize it across groups of 4 contiguous threads (tid 0..3, tid 4..7, and so on). We can stick with warp tiling, since it minimizes the number of unique values required across the whole warp, but we now also need to make sure that groups of 4 contiguous lanes within the warp access the least unique data from `A` and `B`.
+
+This is exactly what the MAXAS layout achieves, also called the pairs layout, which originates from Scott Gray's [MAXAS SGEMM implementation](https://github.com/NervanaSystems/maxas/wiki/SGEMM). The idea behind it is that given a group of 4 contiguous thread IDs (tid 0..3 for example), we can assign them a 1×4 output of `C`, a 4×1, and so on — but the shape that minimizes the unique data to be loaded from shared memory is a 2×2 layout.
+
+![Two 4 by 8 lane grids side by side, rows labelled A0 to A3 and columns labelled B0 to B7, each cell holding one of the 32 lane IDs of a warp. Under standard warp tiling the lanes are assigned row-major, so lanes 0 to 3 sit in a single row and need 1 unique A operand and 4 unique B operands. Under the MAXAS pairs layout the lanes are assigned down each column in pairs, so lanes 0 to 3 occupy a compact 2 by 2 region and need 2 unique A operands and 2 unique B operands](./lane-layouts.png)
 
