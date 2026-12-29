@@ -1,8 +1,9 @@
 ---
 author: Sathvik Swaminathan
-pubDatetime: 2026-12-29T16:11:20Z
+pubDatetime: 2026-12-29T16:21:52Z
 title: Deriving a Fast GEMM on CUDA Cores
 featured: true
+draft: false
 tags:
   - gpu
   - performance
@@ -108,21 +109,6 @@ $$
 Computing each output of `C` requires `K` multiplies and `K` adds, resulting in `K` FMAs. So the whole GEMM requires `M × N × K` FMAs, or `2MNK` FLOPs.
 
 To compute each output, the algorithm walks along the `k` axis of both `A` and `B`, loading `K` values of `A` and `K` values of `B`. Computing the next output requires loading the next set of `A` and `B` values. Therefore, for `K` FMAs, the algorithm loads `2K` FP32 values, resulting in an AI of `0.5` FMAs per load.
-
-```c
-__global__ void sgemm_naive_inner_product(int M, int N, int K,
-                                          float* A, float* B, float* C)
-{
-    int col = blockIdx.x * blockDim.x + threadIdx.x;
-    int row = blockIdx.y * blockDim.y + threadIdx.y;
-
-    float acc = 0.0f;
-    for (int k = 0; k < K; k++)
-        acc += A[row * K + k] * B[k * N + col];
-
-    C[row * N + col] = acc;
-}
-```
 
 ### Outer Product
 
@@ -895,6 +881,10 @@ First, each CTA advances its `A`, `B` and `C` pointers to the start of the data 
 Then every thread stages one `float4` of `A` and one `float4` of `B` into shared memory — a single vectorized load each, which is exactly enough to cover the 128 × 8 `A` tile and the 8 × 128 `B` tile across 256 threads:
 
 ```c
+    const int tid = threadIdx.x;
+    const int tx = tid % 16;            // thread's column in the 16x16 thread grid
+    const int ty = tid / 16;            // thread's row
+
     const int a_row = tid / 2;          // 0..127
     const int a_col = (tid % 2) * 4;    // float4 start: 0 or 4 (covers 0..7)
     const int b_row = tid / 32;         // 0..7

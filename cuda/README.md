@@ -5,7 +5,7 @@ single optimization, and all of them are timed through the same harness
 against the same cuBLAS reference, so the rows of the post's summary table are
 directly comparable.
 
-Post: [Deriving a Fast GEMM on CUDA Cores](https://sathvikswaminathan.github.io/posts/anatomy-of-a-fast-gemm-on-cuda-cores/)
+Post: [Deriving a Fast GEMM on CUDA Cores](https://sathvikswaminathan.github.io/posts/deriving-a-fast-gemm-on-cuda-cores/)
 
 The target hardware is a **Tesla T4 (`sm_75`)**, which is what Google Colab's
 free tier hands out. Nothing here is T4-specific except the tuning: `make
