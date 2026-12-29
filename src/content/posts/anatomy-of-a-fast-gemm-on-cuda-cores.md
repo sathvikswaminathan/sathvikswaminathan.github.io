@@ -315,22 +315,7 @@ The warp tile is the union of all 32 thread tiles assigned to a warp. Its dimens
 
 Fewer unique floats is necessary but not sufficient. It sets how much data a warp needs per `k` step, but whether those floats can be read without bank conflicts depends on where each lane's 8 rows and 8 columns sit in shared memory. Note that a bank conflict can only occur between lanes of the _same_ instruction: a load reads either from the `A` tile or from the `B` tile, never both, so an `A` value and a `B` value in the same bank never conflict with each other.
 
-### Laying Out a Lane's Eight Values
-
-A vectorized load adds a constraint of its own. An `LDS.128` asks for `16 bytes` per lane, and a wavefront moves at most `128 bytes`, so shared memory serves the instruction in phases of 8 lanes, and the banks that matter are the ones touched within a phase.
-
-With the `4×8` grid and contiguous thread tiles (lane `(lm, ln)` owns rows `8·lm … 8·lm + 7` and columns `8·ln … 8·ln + 7`), a lane's 8 columns of `B` arrive as two `LDS.128`s, at offsets `8·ln` and `8·ln + 4`. A phase covers `ln = 0 … 7`, so the first load touches word offsets 0, 8, 16, …, 56 and the second touches 4, 12, 20, …, 60. Those offsets span 64 floats, which wraps the 32 banks twice, so offsets 0 and 32 fall in the same bank, as do 8 and 40, and so on. Each request uses only 4 of the 32 banks and hits each of them twice: a 2-way bank conflict on every load of `B`.
-
-The fix does not touch the 96 unique floats at all; it changes which 8 columns a lane owns. Instead of one contiguous run of 8, give each lane two 4-wide groups half a warp tile apart, at `4·ln` and `4·ln + WN/2`:
-
-```c
-const int n0 = warp_n * WN + lane_n * 4;
-const int n1 = n0 + WN / 2;
-```
-
-Each `LDS.128` now walks offsets `4·ln` for `ln = 0 … 7`, which is `32` consecutive floats across the phase, spanning all `32` banks exactly once. The same split applies to `A` whenever the lane grid makes a warp read more rows of `A` than columns of `B`. The only thing it costs is the epilogue: a thread's 8 outputs are no longer 8 contiguous columns of `C`, so the accumulators have to be written back to the two column groups the thread actually owns.
-
-> Vectorized loads also expose an undocumented behaviour: the hardware broadcasts shared-memory data only within groups of `4` threads, not across the whole warp. We explore this in the [Kernel Evaluation](#kernel-evaluation) section, where it leads to the pairs layout.
+> Vectorized loads to shared memory also expose an undocumented behaviour: data can be broadcast only within groups of `4` threads, not across the whole warp. The [Kernel Evaluation](#kernel-evaluation) section discusses this.
 
 Until now, we have assumed that the data required by the FMAs is already available in shared memory. In the next section we will see how it gets there.
 
