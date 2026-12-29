@@ -1,7 +1,7 @@
 ---
 author: Sathvik Swaminathan
 pubDatetime: 2026-10-20T05:00:00Z
-title: Anatomy of a Fast GEMM on CUDA Cores
+title: Deriving a Fast GEMM on CUDA Cores
 featured: true
 draft: true
 tags:
@@ -51,7 +51,7 @@ The post first lays the groundwork for the different optimization techniques and
 | FP32 FMAs per SM per cycle               | 64                                 |
 | Documented boost clock                   | 1.59 GHz                           |
 | **Clock used throughout this post**      | **0.90 GHz**                       |
-| Peak FP32 throughput at 0.90 GHz         | 4.608 TFLOPs/sec                   |
+| Peak FP32 throughput at 0.90 GHz         | 4.608 TFLOP/s                      |
 | DRAM                                     | 16 GB GDDR6                        |
 | DRAM bandwidth                           | 320 GB/sec peak, ~220 GB/sec achieved |
 | L2 cache                                 | 4 MB                               |
@@ -69,7 +69,7 @@ The post first lays the groundwork for the different optimization techniques and
 
 ## Table of contents
 
-## Where the FLOPs come from
+## Where the FLOPs Come From
 
 Every SM is divided into 4 subpartitions, known as SMSPs. Each SMSP has a warp scheduler that can issue one warp-wide instruction per cycle. A warp is a group of 32 threads, and each thread's position within its warp is called its lane (`0–31`). Each SMSP also has its own CUDA cores: 16 FP32 cores per SMSP on the T4.
 
@@ -317,7 +317,7 @@ The warp tile is the union of all 32 thread tiles assigned to a warp. Its dimens
 
 Fewer unique floats is necessary but not sufficient. It sets how much data a warp needs per `k` step, but whether those floats can be read without bank conflicts depends on where each lane's 8 rows and 8 columns sit in shared memory. Note that a bank conflict can only occur between lanes of the _same_ instruction: a load reads either from the `A` tile or from the `B` tile, never both, so an `A` value and a `B` value in the same bank never conflict with each other.
 
-> Vectorized loads to shared memory also expose an undocumented behaviour: data can be broadcast only within groups of `4` threads, not across the whole warp. The [Kernel Evaluation](#kernel-evaluation) section discusses this.
+> Vectorized loads to shared memory also expose an undocumented behavior: data can be broadcast only within groups of `4` threads, not across the whole warp. The [Kernel Evaluation](#kernel-evaluation) section discusses this.
 
 Until now, we have assumed that the data required by the FMAs is already available in shared memory. In the next section we will see how it gets there.
 
@@ -341,18 +341,18 @@ Since shared memory is limited, `BM + BN` has to stay within a budget. Under thi
 
 The threads in a CTA can also choose to load `BM` entries of `A` and `BN` entries of `B` across multiple `k` steps at once, say `BK` of them. This does not affect the AI, since the FLOPs performed would be `BK` times higher and the floats loaded would also be `BK` times higher, canceling out in the AI equation. What it does achieve is fewer trips to GMEM, at the cost of a higher shared memory footprint. SMEM per CTA is then `BK · (BM + BN) · 4` bytes, and double that with double buffering.
 
-#### Lower Limit for B
+#### Lower Bound for B
 
-The lower limit for `B` is set by the condition that GMEM does not become the bottleneck. To be conservative, we assume that L2 does not help, and every byte loaded by a CTA comes from DRAM.
+The lower bound for `B` is set by the condition that GMEM does not become the bottleneck. To be conservative, we assume that L2 does not help, and every byte loaded by a CTA comes from DRAM.
 
-At the locked clock of `0.90 GHz`, with 40 SMs each performing `128 FLOPs` per cycle, the peak throughput is `40 × 128 × 0.9 GHz = 4.608 TFLOPs/sec`.
+At the locked clock of `0.90 GHz`, with 40 SMs each performing `128 FLOPs` per cycle, the peak throughput is `40 × 128 × 0.9 GHz = 4.608 TFLOP/s`.
 
 The other half of the ratio is the DRAM bandwidth, and here the datasheet number is the wrong one to use. `320 GB/sec` is the pin rate; the bandwidth a streaming kernel actually gets on a T4 is about `220 GB/sec`, which is what Jia et al. measure. Sizing a tile against the pin rate would set the bar too low and let a tile through that is DRAM-bound in practice, so we use the achieved figure.
 
 To prevent DRAM transfers from being the bottleneck, we therefore need a minimum AI of
 
 $$
-\frac{4.608 \ \text{TFLOPs/sec}}{0.22 \ \text{TB/sec}} \approx 21 \ \text{FLOPs per byte}
+\frac{4.608 \ \text{TFLOP/s}}{0.22 \ \text{TB/sec}} \approx 21 \ \text{FLOPs per byte}
 $$
 
 $$
@@ -361,7 +361,7 @@ $$
 
 For a square block tile, `B` must therefore be at least `84`.
 
-#### Upper Limit for B
+#### Upper Bound for B
 
 Big tile sizes require more threads, and every thread requires registers for its accumulators, inputs and other bookkeeping.
 
@@ -464,7 +464,6 @@ The warps in a CTA are tied together by `__syncthreads`. This is where having tw
 
 - **Barriers:** With two `128×128` CTAs, a `__syncthreads` stalls only the 8 warps of its own CTA. While they wait for the slowest warp, or for a global load that was not fully hidden, the 8 warps of the other CTA can keep issuing FFMAs. With a single `256×128` CTA, all 16 warps wait at the same barrier at every `k` tile, and the slowest warp holds up the whole SM.
 - **Prologue and epilogue:** Every CTA starts by loading its first tile, with no compute to overlap it with, and ends by writing its output tile to `C`. With two CTAs per SM, one CTA is usually computing while the other is starting or finishing. With one CTA per SM, the SM sits idle during every prologue and epilogue.
-- **Small problems:** Bigger tiles mean fewer CTAs. For a `1024×1024×1024` matrix multiply, `128×128` results in 64 CTAs, while `256×128` results in only 32 CTAs. Either way, 8 of the T4's 40 SMs are left with nothing to do. We will come back to this in the [Wave Quantization](#wave-quantization) section.
 
 A single `256×128` CTA owns the whole SM, so it has no contention for shared memory, the L1 or the load/store units. But when it stalls at a barrier there is nothing else to switch to, so it loses the latency hiding that two independent CTAs provide.
 
@@ -474,7 +473,7 @@ So when would `256×128` be worth giving up the second CTA? Only when the FLOPs-
 
 - **The GEMM gets less DRAM bandwidth than we assumed.** At peak compute and `0.90 GHz`, the `4096³` GEMM takes about `30 ms`. Moving `4.29 GB` in that time, `128×128` needs about `143 GB/sec`, while `256×128` needs only `107 GB/sec`. `143 GB/sec` is about `65%` of the `220 GB/sec` the card sustains. At the full `1.59 GHz` boost the same tile would be asking for `253 GB/sec`, more than the card can deliver, and `256×128` would start to look necessary.
 
-- **The compute rate is much higher.** The T4's FP16 tensor cores deliver about `65 TFLOPs/sec` at boost, or about `37 TFLOPs/sec` at `0.90 GHz`, which raises the target to roughly `170 FLOPs per byte`. No block tile reaches that from DRAM alone, so tensor-core kernels rely on L2 reuse and use the biggest tiles that fit, typically `128×256` or `256×128`.
+- **The compute rate is much higher.** The T4's FP16 tensor cores deliver about `65 TFLOP/s` at boost, or about `37 TFLOP/s` at `0.90 GHz`, which raises the target to roughly `170 FLOPs per byte`. No block tile reaches that from DRAM alone, so tensor-core kernels rely on L2 reuse and use the biggest tiles that fit, typically `128×256` or `256×128`.
 
 Neither applies to our FP32 GEMM at the clock we are benchmarking at. So for the rest of this blog we will assume a block tile size of `128×128`.
 
@@ -568,7 +567,7 @@ store acc to C
 
 Turing has no instruction for copying global memory directly into shared memory (`cp.async` arrived with Ampere), so the next slice has to pass through registers on its way there: an `LDG` brings it into registers, and an `STS` writes it to `As[nxt]` and `Bs[nxt]`. The `LDG`s are issued at the start of the `k` tile, and their results are only needed at the end, so the global-memory latency is overlapped with the `BK` rank-1 updates in between.
 
-Those staging registers are live for the entire `k` tile, so double buffering adds to the register budget as well as the shared memory footprint. A slice holds `128 × BK` floats of `A` and `BK × 128` floats of `B`, so with `256` threads per CTA each thread stages `BK / 2` floats of each, or **`BK` registers per thread** — at `BK = 8`, `8` floats, issued as two `LDG.128` instructions (one for `A`, one for `B`). The `8×8` thread tile leaves room for these: `64` accumulators, `32` operand registers (the current `k` step's `a` and `b`, plus the prefetched set for `k+1`), `8` staging registers and about `24` for bookkeeping estimate to roughly `128` registers per thread, about each CTA's half of the register file (`32,768` registers for `256` threads). That leaves little slack for a deeper slice: `BK = 16` would ask for `8` more staging registers, which would likely either spill or push the CTA past its half of the register file and cost us the second CTA.
+Those staging registers are live for the entire `k` tile, so double buffering adds to the register budget as well as the shared memory footprint. A slice holds `128 × BK` floats of `A` and `BK × 128` floats of `B`, so with `256` threads per CTA each thread stages `BK / 2` floats of each, or **`BK` registers per thread** — at `BK = 8`, `8` floats, issued as two `LDG.128` instructions (one for `A`, one for `B`). The `8×8` thread tile leaves room for these: `64` accumulators, `32` operand registers (the current `k` step's `a` and `b`, plus the prefetched set for `k+1`), `8` staging registers and about `24` for bookkeeping add up to roughly `128` registers per thread, which is exactly each CTA's half of the register file (`32,768` registers for `256` threads). That leaves little slack for a deeper slice: `BK = 16` would ask for `8` more staging registers, which would likely either spill or push the CTA past its half of the register file and cost us the second CTA.
 
 Is one `k` tile of compute enough to hide the load? One `k` tile of a `128×128` CTA at `BK = 8` is `128 × 128 × 8 = 131,072` FMAs. At `64` FMAs per cycle, that's `2,048` cycles for one CTA, or `4,096` cycles when two CTAs share the SM:
 
@@ -628,7 +627,7 @@ If the slice is stored into SMEM in the same row-major order, `As[m][k]` sits at
 
 That's a `4`-way bank conflict on every load of `A`, which raises the latency of each `LDS`, on top of the `4×` more load instructions. To fix this, `A` is typically **transposed** on its way from GMEM into SMEM, and stored as `As[k][m]` at address `k · 128 + m`. Column `k` of the `A` tile becomes row `k` of `As`, so a thread's `8` values are contiguous and come in with two `LDS.128`s. The lane groups now start `8` floats apart, in different banks, and the conflicts are gone. From the compute loop's point of view, `A` now looks exactly like `B`: one contiguous row per `k` step.
 
-> `ptxas` fully unrolls the `k` loop and can merge a thread's scalar reads across those steps into vector loads, which changes the bank conflict behaviour. The [Kernel Evaluation](#kernel-evaluation) section explores this.
+> `ptxas` fully unrolls the `k` loop and can merge a thread's scalar reads across those steps into vector loads, which changes the bank conflict behavior. The [Kernel Evaluation](#kernel-evaluation) section explores this.
 
 ![Two 32-bank grids side by side, showing where one warp's A operands land under the 4 by 8 lane grid. Stored row-major as As at m k, address m times 8 plus k, the four lanes that own different rows read addresses 0, 64, 128 and 192 for a0 at k equals 0; all four are multiples of 32, so all four land in bank 0 and the load is serialized into 4 wavefronts, and because the 8 values a thread needs are 8 floats apart they also need 8 separate LDS.32 instructions. Stored transposed as As at k m, address k times 128 plus m, the same four lane groups start at 0, 8, 16 and 24, landing in banks 0, 8, 16 and 24, and each group's 8 values are contiguous, so one wavefront serves the request and 2 LDS.128 instructions replace the 8 LDS.32](./a-transpose-banks.png)
 
@@ -674,7 +673,7 @@ __shared__ float As[2][BK][BM + APAD];
 
 The address of `As[k][m]` becomes `k · (BM + APAD) + m`, so two lanes writing rows `k` and `k + 4` of the same column `m` are now `4 · (BM + APAD)` floats apart instead of `4 · BM`.
 
-How much padding? The smallest value that breaks the conflict is `PAD = 1`. With a stride of `129` floats, rows `k` and `k + 4` are `4 × 129 = 516` floats apart, which is `4` banks rather than `0`. But a row is then `129 × 4 = 516 bytes`, which is not a multiple of `16`, so the start of a row is only 4-byte aligned for odd `k`, and `LDS.128` needs a 16-byte aligned address.
+How much padding? The smallest value that breaks the conflict is `PAD = 1`. With a stride of `129` floats, rows `k` and `k + 4` are `4 × 129 = 516` floats apart, which is `4` banks rather than `0`. But a row is then `129 × 4 = 516 bytes`, which is not a multiple of `16`, so a row starts on a 16-byte boundary only when `k` is a multiple of `4` and `LDS.128` needs a 16-byte aligned address.
 
 `PAD = 4` keeps the alignment. A row is `132` floats, or `528 bytes`, still a multiple of `16`, so every row of `As` starts 16-byte aligned and `LDS.128` works exactly as before. And rows `k` and `k + 4` are now `4 × 132 = 528` floats apart, which is `16 × 32 + 16`: `16` banks apart.
 
@@ -778,7 +777,7 @@ $$
 S = \frac{\text{slots}}{\gcd(\text{slots},\ \text{left})} = \frac{80}{\gcd(80,\ 64)} = \frac{80}{16} = 5
 $$
 
-The grid becomes `960 + 64 × 5 = 1,280` CTAs, which is exactly `16 × 80`. Anything smaller than `5` leaves a tail again; anything larger fills whole waves too, but at the cost of more CTAs, more prologues and more atomics for no further gain.
+The grid becomes `960 + 64 × 5 = 1,280` CTAs, which is exactly `16 × 80`.
 
 Note that `S` depends on the machine, not just on the problem. `slots` is `2 × SMs`, so the same kernel on a card with a different SM count derives a different split factor. Hard-coding `5` would tie the kernel to the T4.
 
@@ -792,22 +791,23 @@ Since `512` does not divide by `5`, the pieces are not all the same length: thre
 
 ## Kernel Evaluation
 
-We evaluate each kernel by adding the optimizations described above one at a time and measuring how much each one improves throughput. Run on Google Collab T4 free tier.
+We evaluate each kernel by adding the optimizations described above one at a time and measuring how much each one improves throughput. All of them were run on the free-tier Google Colab T4.
 
 ### Benchmarking Methodology
 
 - The T4 is a passively cooled 70 W card, and GPU Boost adjusts the SM clock to stay within its power and thermal limits. Dense kernels like cuBLAS settle at ~930 MHz, while lighter ones boost higher. To keep the comparison (`TFLOP/s`) fair, we lock all kernels at 900 MHz.
 
-- Each kernel gets 3 warm-up launches before timing, so we measure it in steady state. The score is averaged across 20 iterations. Profiled runs with NCU launch 3 warm up runs and the Nsight metrics for the next run are reported.
+- Each kernel gets 3 warm-up launches before timing, so we measure it in steady state. The score is averaged across 20 iterations. Profiled runs with NCU launch 3 warm-up runs, and the Nsight metrics for the next run are reported.
 
-- Kernels are compiled with nvcc -O3
+- Kernels are compiled with `nvcc -O3`.
 
-- The T4's theoretical FP32 peak at 900 MHz is 4.608 TFLOPS.
-```
-40 SMs × 64 FP32 lanes per SM × 2 FLOPs per FMA × 0.9 GHz
-= 2,560 lanes × 2 × 0.9 × 10⁹
-= 4.608 × 10¹² FLOPs/sec
-```
+- The T4's theoretical FP32 peak at 900 MHz is 4.608 TFLOP/s:
+
+  ```text
+  40 SMs × 64 FP32 lanes per SM × 2 FLOPs per FMA × 0.9 GHz
+  = 2,560 lanes × 2 × 0.9 × 10⁹
+  = 4.608 × 10¹² FLOPs/sec
+  ```
 
 ### cuBLAS -- The Baseline
 
@@ -868,7 +868,7 @@ Below is the performance for each block shape (`blockDim.x` × `blockDim.y`):
 | `sm__warps_active.avg.pct_of_peak_sustained_active`           | 99.87%        | 99.89%        | 99.99%         |
 | `launch__registers_per_thread`                                | 53            | 53            | 53             |
 
-`l1tex__throughput.avg.pct_of_peak_sustained_elapsed` rises from 77.84% to 93.05% to 98.89% as performance drops, indicating that the L1 data pipe is saturating and is the bottleneck. `smsp__warp_issue_stalled_lg_throttle_per_warp_active.pct` confirms this: it climbs from 70.91% to 77.03% to 86.72%, showing that warps increasingly stall because the global load queue into L1 is full.
+`l1tex__throughput.avg.pct_of_peak_sustained_elapsed` rises from 77.84% to 93.05% to 98.89% as performance drops, indicating that the L1 data pipe is saturating and is the bottleneck. `smsp__warp_issue_stalled_lg_throttle` confirms this: it climbs from 70.91% to 77.03% to 86.72%, showing that warps increasingly stall because the global load queue into L1 is full.
 
 The wavefronts-per-request row, computed as `l1tex__data_pipe_lsu_wavefronts.sum` / `l1tex__t_requests_pipe_lsu_mem_global_op_ld.sum`, shows why. 16×16 and 8×32 need more wavefronts per request because each warp's loads are spread across more 128 B cache lines. With `blockDim.x = 32`, all threads in a warp share the same row, so the `A` load is a single broadcast address and the `B` load is one contiguous 128 B line, which costs one wavefront each. With 16×16 and 8×32, a warp spans 2 and 4 rows, so its `A` load touches 2 and 4 separate lines. The request count is identical across all three shapes — only the wavefronts each request costs changes.
 
@@ -878,7 +878,7 @@ However, even at 32×8, FMA pipe utilization is only 20.07%, because `lg_throttl
 
 ### Register & Block Tiling
 
-Here each CTA is responsible for one 128 × 128 output block of `C`, launched with 256 threads, with each computing the outer product of a 8x8 tile of `C`:
+Here each CTA is responsible for one 128 × 128 output block of `C`, launched with 256 threads, with each thread computing an 8×8 tile of `C` through outer products:
 
 ```c
 dim3 block(256);
@@ -967,7 +967,7 @@ With unrolling, `short_scoreboard`, the stall where a warp waits on a shared-mem
 
 A 256-thread CTA at 128 registers per thread occupies 32,768 registers, exactly half of a T4's 65,536-register file, so two CTAs fit per SM. At 133 registers the CTA needs 34,048, and the second one no longer fits, lowering the occupancy. Those extra warps are the only latency-hiding mechanism this kernel has. Each k step opens with a global load, a shared store, and a `__syncthreads()`, and nothing in the CTA can run ahead of that barrier. With two CTAs resident, the SM switches to the other one and keeps issuing through the stall. With one, there is nothing to switch to and the SM idles.
 
-However, the unrolled kernel can be launched with `__launch_bounds__(256, 2)` which tells `ptxas` to run atleast 2 CTAs per SM and accordingly introduce optimizations to reduce the register usage. unrolled kernel with these bounds reports a throughput of 3.01 TFLOP/sec, the same as the no unroll version.
+However, the unrolled kernel can be launched with `__launch_bounds__(256, 2)`, which tells `ptxas` to fit at least 2 CTAs per SM and to optimize for that by reducing register usage. The unrolled kernel with these bounds reports a throughput of 3.01 TFLOP/s, the same as the no-unroll version.
 
 In this kernel, the busiest unit is the data stage of L1: both `l1tex__throughput.avg.pct_of_peak_sustained_elapsed` and `tpc__l1tex_data_pipe_lsu_wavefronts.avg.pct_of_peak_sustained_elapsed` are at 96.53%. With `mio_throttle` the top stall at 29.21%, the data stage is saturated by shared-memory traffic, either from too many `LDS`/`STS` instructions or from bank-conflict replays.
 
@@ -996,7 +996,7 @@ So 40% of all shared-load wavefronts are caused by bank-conflicts. The only data
 
 **A.** In the source, each thread reads 8 values down a column of `As` (rows `ty*8` to `ty*8 + 7`) for every `k`. Threads with the same `ty` read the same rows, so the value is broadcast to them. A warp covers two values of `ty`, whose rows are 8 apart, i.e. 64 FP32s apart, which falls in the same banks. On paper that looks like a conflict. However, `BK` and `TM` are compile-time constants, so the compiler fully unrolls the `k` loop. The SASS shows that `ptxas` then merges the reads for `k = 0..3` (four consecutive FP32s in a row of `As`, 128 bits) into a single `LDS.128`, and likewise for `k = 4..7`. Shared memory serves 128-bit loads one quarter-warp (8 lanes) at a time, because one wavefront moves at most 128 bytes. Lanes 0–7 all share the same `ty`, so every quarter-warp reads a single address and gets it as a broadcast. The two rows that would collide are in different quarter-warps, so they never compete for a bank, and `A` causes no conflicts.
 
-Transposing `A` was meant to prevent exactly this kind of conflict, but because of the compiler's vectorization there was none to remove. As a check, I transposed `A` anyway
+Transposing `A` was meant to prevent exactly this kind of conflict, but because of the compiler's vectorization there was none to remove. As a check, I transposed `A` anyway.
 
 ### A Transpose
 
@@ -1082,7 +1082,7 @@ Those stores also bring new bank conflicts with them: `l1tex__data_bank_conflict
 
 The shared-load conflict count, meanwhile, is unchanged at 268,435,456 — confirming that none of the load conflicts ever came from `A`. All of them come from `B`.
 
-### Eliminating A Transpose's and B's bank conflicts
+### Eliminating the A Transpose's and B's Bank Conflicts
 
 #### A Transpose -- Padding
 
@@ -1150,11 +1150,11 @@ This kernel reports a throughput of 3.05 TFLOP/s.
 
 `l1tex__data_bank_conflicts_pipe_lsu_mem_shared_op_st.sum` has dropped to 0, which lifts issue slot efficiency to 67%. Note that the store _instruction_ count is unchanged at 20,971,520 — padding removes the replays, not the scalar stores themselves, so this recovers the conflict cost of the transpose but not its instruction cost.
 
-The padding is not free either: `launch__shared_mem_per_block_static` grows from 8192 to 8320 bytes. That happens to be harmless here, since this kernel is bound by registers at 2 CTAs/SM and shared memory would still allow 4.
+The padding is not free either: `launch__shared_mem_per_block_static` grows from 8192 to 8320 bytes. That happens to be harmless here, since this kernel is bound by registers at 2 CTAs/SM.
 
 The load conflicts are untouched at 268,435,456, and `mio_throttle` is still the dominant stall at 35.48%. `B` is next.
 
-#### Fixing B's conflicts
+#### Fixing B's Conflicts
 
 The trick is to make each `float4` request from shared memory into the `b` register tile span all 32 banks, rather than splitting those 32 banks across the two loads as the previous kernel did.
 
@@ -1307,7 +1307,7 @@ Next, we will look at how shared-memory double buffering helps overlap the laten
 
 ### SMEM Double Buffering
 
-The stall this kernel targets is `long_scoreboard`, i.e. warps waiting on the global loads that fill the next `BK` slice by ensuring the next slice is already in flight while the current one is still being multiplied.
+The stall this kernel targets is `long_scoreboard`: warps waiting on the global loads that fill the next `BK` slice. The fix is to keep the next slice already in flight while the current one is still being multiplied.
 
 This costs a second shared-memory buffer. One buffer holds the slice the CTA is computing on, the other receives the slice it will compute on next. Each iteration issues the global load for the next slice first and runs the current slice's FMAs behind it, so the latency to global memory overlaps with useful work instead of blocking it.
 
@@ -1361,7 +1361,7 @@ The prologue fills buffer 0 with slice 0
   __syncthreads();
 ```
 
-The main loop then overlaps the global latency of the next slice with the compute of the current one. `buf^ = 1` switches between both buffers every iteration to ensure `compute_tile` computes on the current tile.
+The main loop then overlaps the global latency of the next slice with the compute of the current one. `buf ^= 1` switches between the two buffers every iteration, so that `compute_tile` always computes on the current one.
 
 ```c
   int buf = 0;
@@ -1418,20 +1418,20 @@ This kernel reports a throughput of 4.27 TFLOP/s, 96.17% of cuBLAS.
 | `smsp__warp_issue_stalled_math_pipe_throttle`                 | 27.47%            | 31.58%        |
 | `smsp__warp_issue_stalled_mio_throttle`                       | 7.05%             | 2.07%         |
 | `smsp__warp_issue_stalled_short_scoreboard`                   | 3.74%             | 0.34%         |
-launch__waves_per_multiprocessor		12.8	12.8
+| `launch__waves_per_multiprocessor`                            | 12.8              | 12.8          |
 
 
 The wavefronts per load is computed as `l1tex__data_pipe_lsu_wavefronts_mem_shared_op_ld.sum` (the wavefronts for shared loads) ÷ `smsp__inst_executed_op_shared_ld.sum` (the shared load instructions).
 
-- Our kernel experiences higher `mio_throttle` and `short_scoreboard` than the cuBLAS kernel. The source of this seems to be that our kernel incurs 3 wavefronts per load to shared memory, whereas cuBLAS only incurs 2. This indicates that in the cuBLAS kernel, the loads within a warp are combined such that they can be served in fewer wavefronts. We introduced warp tiling earlier in our kernel to address exactly this issue. However, it looks like for vectorized loads, data can be broadcast only among a group of 4 threads and not all 32 threads, as is the case for scalar loads. This is not officially documented, but there have been [discussions on forums](https://forums.developer.nvidia.com/t/how-to-calculate-the-bank-conflicts/374947) that expose this behaviour.
+- Our kernel experiences higher `mio_throttle` and `short_scoreboard` than the cuBLAS kernel. The source of this seems to be that our kernel incurs 3 wavefronts per load to shared memory, whereas cuBLAS only incurs 2. This indicates that in the cuBLAS kernel, the loads within a warp are combined such that they can be served in fewer wavefronts. We introduced warp tiling earlier in our kernel to address exactly this issue. However, it looks like for vectorized loads, data can be broadcast only among a group of 4 threads and not all 32 threads, as is the case for scalar loads. This is not officially documented, but there have been [discussions on forums](https://forums.developer.nvidia.com/t/how-to-calculate-the-bank-conflicts/374947) that expose this behavior.
 
 - Our kernel also executes more instructions through the FMA pipe than cuBLAS. Since for given matrix dimensions the number of FMA instructions is more or less fixed, there are instructions other than FMAs being executed on the FMA pipe by our kernel.
 
-- `launch__waves_per_multiprocessor` is 12.8 across both kernels (minor bottleneck)
+- `launch__waves_per_multiprocessor` is 12.8 across both kernels, a minor bottleneck for both.
 
 We will address these observations in the next sections.
- 
-### Revisitng Warp Tiling -- Pairs Layout
+
+### Revisiting Warp Tiling -- Pairs Layout
 
 The forum discussions exposed that when a warp issues a vectorized load to shared memory, data is shared only across groups of four threads within that warp. This means it is not sufficient to minimize the unique data a shared-memory load pulls across the 32 threads of a warp, which is what the earlier warp tiling section did; we also need to minimize it across groups of 4 contiguous threads (tid 0..3, tid 4..7, and so on). We can stick with warp tiling, since it minimizes the number of unique values required across the whole warp, but we now also need to make sure that groups of 4 contiguous lanes within the warp access the least unique data from `A` and `B`.
 
@@ -1506,7 +1506,7 @@ This kernel reports a throughput of 4.39 TFLOP/s.
 
 The pairs layout lowers the wavefronts per SMEM load to 2, matching cuBLAS, which in turn raises the issue slot efficiency to 96%.
 
-### Eliminating additional FMA pipe instructions
+### Eliminating Additional FMA Pipe Instructions
 
 For C = A × B with M = N = K = 4096, the multiply-accumulates required are 4096³ = 68,719,476,736. Counted once per warp rather than once per thread — divided by 32 — that is **2147.5M warp-level FFMA instructions**, and the problem fixes that number. cuBLAS reports ~2148M. The pairs-layout kernel reports 2160.1M: 12.6M more than the arithmetic calls for.
 
@@ -1519,9 +1519,9 @@ All three can go, and the fix is the same in each case: replace an *index* that 
 The old version rebuilt both addresses from `k0` every iteration, and `&B[(k0 + b_row) * N + b_col]` multiplies by `N` — a runtime argument the compiler cannot turn into a shift. Consecutive iterations differ by a constant, so form each address once and only add afterwards:
 
 ```c
-const float* pA = &A[a_row * K + a_col];  // each thread points to its corresponding entries in  
-const float* pB = &B[b_row * N + b_col];  // in the first BK slice of A and B in GMEM 
-const long long stepB = static_cast<long long>(BK) * N; 
+const float* pA = &A[a_row * K + a_col];  // each thread points to its own entries in
+const float* pB = &B[b_row * N + b_col];  // the first BK slice of A and B in GMEM
+const long long stepB = static_cast<long long>(BK) * N;
 
 auto load_tile = [&](float4& a4, float4& b4) {
   a4 = *reinterpret_cast<const float4*>(pA);
@@ -1555,7 +1555,7 @@ float* const rdB = &tiles[0].B[0][n0];        // read buffer for compute_tile fo
 constexpr int FLIP = sizeof(Tile);
 ```
 
-Those four pointers are `const`, and that is the optimisation rather than documentation: every per-thread offset — `a_col`, `a_row`, `m0`, `n0` — is folded in once, before the loop, and nothing has to be maintained across the loop's back edge. The only mutable state left is `off`, an `int` that alternates between `0` and `FLIP`.
+Those four pointers are `const`, and that is the optimization rather than documentation: every per-thread offset — `a_col`, `a_row`, `m0`, `n0` — is folded in once, before the loop, and nothing has to be maintained across the loop's back edge. The only mutable state left is `off`, an `int` that alternates between `0` and `FLIP`.
 
 Moving a pointer by a byte count needs one small helper, since adding to a `float*` advances by elements rather than bytes:
 
@@ -1613,11 +1613,11 @@ The main loop then flips the buffers by updating `off` alone — `FLIP - off` sw
   compute_tile(off);  // last tile
 ```
 
-This kernel reports a throughput of 4.43 TFLOP/sec, and `smsp__inst_executed_pipe_fma.sum` has dropped to 2147.5M warp instructions — matching the FFMA count the GEMM actually requires, with nothing left on the FMA pipe but the arithmetic itself.
+This kernel reports a throughput of 4.43 TFLOP/s, and `smsp__inst_executed_pipe_fma.sum` has dropped to 2147.5M warp instructions — matching the FFMA count the GEMM actually requires, with nothing left on the FMA pipe but the arithmetic itself.
 
 ### Split-K
 
-The grid has 1024 tiles and the T4 runs 80 blocks at once, so without split-K, `launch__waves_per_multiprocessor` is 12.8. This leaves the last wave only partly full and wastes slots (see the Split-K section). cuBLAS also reports 12.8 waves. Since 12.8 is still considered good, filling the last wave brings only a small improvement. The benefit also varies with the matrix shape: when the block count divides evenly among the SM slots, every wave is already full.
+The grid has 1024 tiles and the T4 runs 80 blocks at once, so without split-K, `launch__waves_per_multiprocessor` is 12.8. This leaves the last wave only partly full and wastes slots (see the [Wave Quantization](#wave-quantization) section). cuBLAS also reports 12.8 waves. Since 12.8 is still considered good, filling the last wave brings only a small improvement. The benefit also varies with the matrix shape: when the block count divides evenly among the SM slots, every wave is already full.
 
 To fill the last wave, the first 960 tiles (`n_full`), which make up 12 full waves, are computed as before. Each of the remaining 64 tiles is split along K among five blocks. This gives 320 blocks that fill 4 waves, each about a fifth as long. The total is now 1280 blocks and 16 waves, but the amount of work is still about 12.8 waves' worth.
 
@@ -1674,7 +1674,7 @@ Five blocks update each split tile, so they must use `atomicAdd`. `launch()` zer
   }
 ```
 
-This kernel reaches 4.45 TFLOP/s, which is 0.45% faster than our previous kernel, 0.22% faster than cuBLAS, and 96.57% of the theoretical peak!
+This kernel reaches 4.45 TFLOP/s, which is 0.45% faster than our previous kernel, 0.23% faster than cuBLAS, and 96.57% of the theoretical peak!
 
 ### Performance Summary
 
