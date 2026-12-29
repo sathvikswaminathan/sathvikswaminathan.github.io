@@ -50,7 +50,6 @@ LADDER = [
     ("32 × 32", 8.0, "8.0", RED_M, "DRAM-bound"),
     ("64 × 64", 16.0, "16.0", RED_M, "DRAM-bound without L2 help"),
     ("64 × 128", 64 * 128 / (2 * (64 + 128)), "21.3", ORANGE, "clears it on paper, with no margin at all"),
-    ("96 × 128", 96 * 128 / (2 * (96 + 128)), "27.4", TEAL_M, "clears the target; awkward warp decomposition"),
     ("128 × 128", 32.0, "32.0", TEAL_D, "clears it, with headroom"),
     ("256 × 128", 256 * 128 / (2 * (256 + 128)), "42.7", TEAL_M, "more margin, at a price (only 1 CTA per SM)"),
     ("256 × 256", 64.0, "64.0", "#e5e5e5", "cannot launch (exceeds the register file)"),
@@ -92,19 +91,6 @@ ax.text(243, 57, "AI = B / 4", fontsize=15.5, fontweight="bold", color=BLUE, ha=
 ax.axhline(TARGET, color=ORANGE, ls=(0, (7, 4)), lw=2.4, zorder=3)
 ax.text(2, TARGET + 4.6, f"{TARGET} FLOPs per byte", fontsize=13, fontweight="bold", color=ORANGE, va="bottom")
 ax.text(2, TARGET + 1.5, "4.608 TFLOP/s  ÷  0.22 TB/s", fontsize=11.5, color=ORANGE, va="bottom")
-
-# the pin-rate alternative, for contrast
-ax.axhline(14.4, color=GREY, ls=(0, (2, 3)), lw=1.6, zorder=2)
-ax.text(
-    2,
-    14.4 - 1.4,
-    "14.4 if sized against the 320 GB/s pin rate  (B ≥ 58)",
-    fontsize=11,
-    color=GREY,
-    ha="left",
-    va="top",
-    style="italic",
-)
 
 for xb, lab, side in [(FLOOR, f"B = {FLOOR}", -1), (B_CEIL, "B ≈ 181", 1)]:
     ax.plot([xb, xb], [0, 80], color=RED, ls=(0, (4, 3)), lw=1.8, zorder=3)

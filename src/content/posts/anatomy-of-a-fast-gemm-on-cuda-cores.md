@@ -22,7 +22,7 @@ This post walks through these optimization techniques and the reasoning behind c
 
 Throughout this post, we consider an FP32 matrix multiply `C = A × B`, where `A` is `M×K`, `B` is `K×N`, and `C` is `M×N`, with `M = N = K = 4096`.
 
-One thing to settle before any of the arithmetic. The T4 is a passively cooled 70 W card, and GPU Boost moves its SM clock around to stay inside that envelope: dense kernels settle near `930 MHz` while lighter ones boost much higher. A throughput number that depends on which clock the card happened to pick is not a number you can reason with, so every kernel in the [Kernel Evaluation](#kernel-evaluation) section is benchmarked with the clock locked at **`900 MHz`**. To keep the paper analysis and the measurements on the same footing, every figure in this post is computed at `900 MHz` too.
+For benchmarking purposes, the T4's SM clock is locked at **`900 MHz`**.
 
 At that clock, the peak FP32 throughput is
 
@@ -155,7 +155,7 @@ Therefore, for the outer product to sustain the SM's peak throughput,
 
 `m / 2 = 4` → `m = 8`.
 
-This means every thread must load at least `8` values of `A` and `8` values of `B` into its registers and compute an `8×8` output tile. The register budget for this is `2m = 16` registers for the inputs plus `m² = 64` registers for the accumulators, `80` registers per thread in total. This is well under the T4's limit of 255 registers per thread.
+This means every thread must load at least `8` values of `A` and `8` values of `B` into its registers and compute an `8×8` output tile. The register budget for this is `2m = 16` registers for the inputs plus `m² = 64` registers for the accumulators, `80` registers per thread in total. This is well under the T4's limit of 255 registers per thread, leaving the compiler plenty of headroom for bookkeeping like address calculation and loop counters.
 
 Every thread is now responsible for computing an `8×8` tile of the output matrix. This is referred to as a **thread tile (TM, TN)** (or a lane tile), and this technique is referred to as **register tiling**.
 
@@ -220,7 +220,7 @@ cycle  21-148 : 64 FFMAs, one every other cycle       (128 cycles of FMA work)
 
 Had the same operands come in one float at a time, the `16` scalar loads would have pushed the first FFMA out to cycle `~27` and the whole step to `~155` cycles, for `η ≈ 83%`. The CUDA cores are idle during these idle slots, waiting for the data to be loaded.
 
-> This trace follows a single warp, which is the worst case. With `4` warps per SMSP, the other three fill most of these idle slots, which is why they matter most when occupancy is low. `nvcc` also hoists the loads for step `k+1` above the FFMAs of step `k` when the `k` loop is fully unrolled, which closes the gap entirely, at the cost of a second set of operand registers. That trade is the subject of the next section.
+> This trace follows a single warp, which is the worst case. With `4` warps per SMSP, the other three fill most of these idle slots, which is why they matter most when occupancy is low. `nvcc` also hoists the loads for step `k+1` above the FFMAs of step `k` when the `k` loop is fully unrolled.
 
 ### Reducing Overhead Slots
 
@@ -257,7 +257,7 @@ For an 8×8 tile that is 16,384 / 64 = 256 threads, and for an 8×16 tile it is 
 | 8×8, CTA 128×128  | 256         | ~128        | 32,768   | 2                         | 16       | 4          |
 | 8×16, CTA 128×128 | 128         | ~200        | 25,600   | 2                         | 8        | 2          |
 
-> Every register count here is an estimate: the accumulators and operands are forced by the tile shape, but `ptxas` owns the bookkeeping and can land either side of it. That matters because `8×8` sits at exactly the budget for `2` CTAs per SM, so a handful of extra registers costs the second CTA — as the kernel evaluation measures.
+> Every register count here is an estimate: the accumulators and operands are forced by the tile shape, but `ptxas` owns the bookkeeping and can land either side of it.
 
 The T4 can hold at most 1024 threads (32 warps) per SM, but neither configuration comes close to that limit. The register file runs out first.
 
@@ -323,7 +323,7 @@ const int n1 = n0 + WN / 2;
 
 Each `LDS.128` now walks offsets `4·ln` for `ln = 0 … 7`, which is `32` consecutive floats across the phase, spanning all `32` banks exactly once. The same split applies to `A` whenever the lane grid makes a warp read more rows of `A` than columns of `B`. The only thing it costs is the epilogue: a thread's 8 outputs are no longer 8 contiguous columns of `C`, so the accumulators have to be written back to the two column groups the thread actually owns.
 
-> This is the documented half of the story. The kernel evaluation runs into an undocumented one: for _vectorized_ shared-memory loads the hardware appears to broadcast only within small groups of lanes rather than across the whole warp, which changes the lane grid chosen here.
+> Vectorized loads also expose an undocumented behaviour: the hardware broadcasts shared-memory data only within groups of `4` threads, not across the whole warp. We explore this in the [Kernel Evaluation](#kernel-evaluation) section, where it leads to the pairs layout.
 
 Until now, we have assumed that the data required by the FMAs is already available in shared memory. In the next section we will see how it gets there.
 
@@ -365,8 +365,6 @@ $$
 \implies \frac{B}{4} \geq 21 \implies B \geq 84
 $$
 
-> The choice of bandwidth matters more than it looks. Against the `320 GB/sec` pin rate the target would be `14.4 FLOPs per byte` and `B ≥ 58`, which lets a `64×64` tile through at `16 FLOPs per byte`. Against the `220 GB/sec` the card actually delivers, `64×64` misses. We will check the achieved DRAM throughput in Nsight once we run the kernels and see which bar was the right one.
-
 For a square block tile, `B` must therefore be at least `84`.
 
 #### Upper Limit for B
@@ -406,14 +404,11 @@ Here is how the different block tile sizes compare against the `21 FLOPs per byt
 | 32×32       |        8.0 |     0.38× | DRAM-bound                                    |
 | 64×64       |       16.0 |     0.76× | DRAM-bound without L2 help                    |
 | 64×128      |       21.3 |     1.02× | clears it on paper, with no margin at all     |
-| 96×128      |       27.4 |     1.30× | clears the target; awkward warp decomposition |
 | **128×128** |   **32.0** | **1.52×** | **clears it, with headroom**                  |
 | 256×128     |       42.7 |     2.03× | more margin, at a price (only 1 CTA per SM)   |
 | 256×256     |       64.0 |     3.05× | cannot launch (exceeds the register file)     |
 
 Notice that `64×128` lands at `1.02×`. It satisfies the inequality and nothing else: any L2 miss pattern worse than the model, or any clock above `900 MHz`, puts it straight back under.
-
-`96×128` clears the target comfortably, so it is worth saying what is awkward about it. Not the warp layout: `192` threads is `6` warps, which tile the CTA as a `3×2` grid of `32×64` warp tiles. The problems are elsewhere. `4096 / 96` is not an integer, so the last row of tiles needs boundary handling; the index math needs divisions by `3` where a power of two needs only shifts; and `6` warps do not spread evenly over the `4` SMSPs.
 
 Keep in mind that this assumes every byte comes from DRAM. In practice, CTAs that share rows of `A` or columns of `B` get some of their data from L2, which lowers the DRAM traffic further. The T4's L2 is only `4 MB`, so there is not much room to lean on it.
 
@@ -461,11 +456,11 @@ $$
 
 This uses exactly the whole register file. The CTA fits, but there is no room for a second CTA on the same SM. Its 16 warps are arranged as `8×2` warp tiles of `32×64`, and it uses only `2 × 8 × (256 + 128) × 4 bytes = 24 KB` of shared memory.
 
-| Configuration | Threads/CTA | Regs/CTA | CTAs/SM | Warps/SM | Warps/SMSP | SMEM/SM | AI (FLOPs/byte) | DRAM traffic (4096³) |
-| ------------- | ----------: | -------: | ------: | -------: | ---------: | ------: | --------------: | -------------------: |
-| 128×128       |         256 |   32,768 |       2 |       16 |          4 |   32 KB |            32.0 |              4.29 GB |
-| 256×128       |         512 |   65,536 |       1 |       16 |          4 |   24 KB |            42.7 |              3.22 GB |
-| 256×256       |        1024 |  131,072 |     0 ✗ |        — |          — |       — |            64.0 |                    — |
+| Configuration | Threads/CTA | Regs/CTA | CTAs/SM | Warps/SM | Warps/SMSP | SMEM/SM | AI (FLOPs/byte) |
+| ------------- | ----------: | -------: | ------: | -------: | ---------: | ------: | --------------: |
+| 128×128       |         256 |   32,768 |       2 |       16 |          4 |   32 KB |            32.0 |
+| 256×128       |         512 |   65,536 |       1 |       16 |          4 |   24 KB |            42.7 |
+| 256×256       |        1024 |  131,072 |     0 ✗ |        — |          — |       — |            64.0 |
 
 Notice that both configurations have the same number of warps per SM, and therefore the same `4` warps per SMSP for the warp scheduler to choose from. The difference is that with `128×128`, those warps belong to two independent CTAs, while with `256×128` they all belong to one.
 
@@ -477,17 +472,17 @@ The warps in a CTA are tied together by `__syncthreads`. This is where having tw
 - **Prologue and epilogue:** Every CTA starts by loading its first tile, with no compute to overlap it with, and ends by writing its output tile to `C`. With two CTAs per SM, one CTA is usually computing while the other is starting or finishing. With one CTA per SM, the SM sits idle during every prologue and epilogue.
 - **Small problems:** Bigger tiles mean fewer CTAs. For a `1024×1024×1024` matrix multiply, `128×128` results in 64 CTAs, while `256×128` results in only 32 CTAs. Either way, 8 of the T4's 40 SMs are left with nothing to do. We will come back to this in the [Wave Quantization](#wave-quantization) section.
 
-The pull in the other direction is contention. Two CTAs share one SM's shared memory, one L1, one set of load/store units and one register file, and they contend for all of them without coordinating: their `k` tiles drift out of phase, so both can hit the shared-memory pipe with their `STS` burst at the same moment. A single `256×128` CTA owns the whole SM and can schedule its own traffic, at the cost of having nothing to switch to when it stalls. We are trading contention for latency hiding, and on a GPU with four warps per SMSP to hide behind, latency hiding is usually the better buy.
+A single `256×128` CTA owns the whole SM, so it has no contention for shared memory, the L1 or the load/store units. But when it stalls at a barrier there is nothing else to switch to, so it loses the latency hiding that two independent CTAs provide.
 
 ![Schematic SM timelines for the two configurations, each of which puts 16 warps on an SM. With two 128 by 128 CTAs the barriers of CTA 0 and CTA 1 are independent and fall at different times, so whenever one CTA is waiting at a __syncthreads the other still has FFMAs to issue and the SM loses only its prologue. With one 256 by 128 CTA all 16 warps wait at the same barrier, so every barrier, along with the prologue and the epilogue, leaves the SM with nothing to issue. A panel below compares the DRAM bandwidth each configuration needs at 0.90 GHz: 128 by 128 asks for 143 GB/sec, about 65% of the 220 GB/sec the card sustains, against 107 GB/sec for 256 by 128](./one-cta-vs-two.png)
 
 So when would `256×128` be worth giving up the second CTA? Only when the FLOPs-per-byte target no longer holds, which can happen in two ways:
 
-- **The GEMM gets less DRAM bandwidth than we assumed.** At peak compute and `0.90 GHz`, the `4096³` GEMM takes about `30 ms`. Moving `4.29 GB` in that time, `128×128` needs about `143 GB/sec`, while `256×128` needs only `107 GB/sec`. `143 GB/sec` is about `65%` of the `220 GB/sec` the card sustains, so there is real margin here — but it is margin bought by the locked clock. At the full `1.59 GHz` boost the same tile would be asking for `253 GB/sec`, more than the card can deliver, and `256×128` would start to look necessary.
+- **The GEMM gets less DRAM bandwidth than we assumed.** At peak compute and `0.90 GHz`, the `4096³` GEMM takes about `30 ms`. Moving `4.29 GB` in that time, `128×128` needs about `143 GB/sec`, while `256×128` needs only `107 GB/sec`. `143 GB/sec` is about `65%` of the `220 GB/sec` the card sustains. At the full `1.59 GHz` boost the same tile would be asking for `253 GB/sec`, more than the card can deliver, and `256×128` would start to look necessary.
 
 - **The compute rate is much higher.** The T4's FP16 tensor cores deliver about `65 TFLOPs/sec` at boost, or about `37 TFLOPs/sec` at `0.90 GHz`, which raises the target to roughly `170 FLOPs per byte`. No block tile reaches that from DRAM alone, so tensor-core kernels rely on L2 reuse and use the biggest tiles that fit, typically `128×256` or `256×128`.
 
-Neither applies to our FP32 GEMM at the clock we are benchmarking at. So for the rest of this blog we will assume a block tile size of `128×128`, and check the achieved DRAM throughput in Nsight to confirm it.
+Neither applies to our FP32 GEMM at the clock we are benchmarking at. So for the rest of this blog we will assume a block tile size of `128×128`.
 
 > Block tiling lowers the bandwidth demand on global memory by reusing each value loaded into shared memory across the whole CTA. Shared memory decides how deep (`BK`) a block tile can be, but the register file decides how big (`BM × BN`) it can be. The register file runs out first, though shared memory is not far behind. Within this budget, `128×128` clears the DRAM target with some room to spare, so we spend the remaining budget on a second CTA per SM to hide latency, rather than on a bigger tile.
 
@@ -571,16 +566,15 @@ for t in 0 .. K/BK − 1:
     for k in 0 .. BK−1:                                   // compute on As[cur], Bs[cur]
         load a[0..7] from As[cur][k], b[0..7] from Bs[cur][k]
         64 FFMAs using a, b
-    STS staging registers → As[nxt], Bs[nxt]              // the LDGs are back by now
+    if t + 1 < K/BK:
+        STS staging registers → As[nxt], Bs[nxt]          // the LDGs are back by now
     __syncthreads()                                        // one barrier per k tile
 store acc to C
 ```
 
-The next slice has to pass through registers on its way to shared memory: an `LDG` brings it into registers, and an `STS` writes it to `As[nxt]` and `Bs[nxt]`. The `LDG`s are issued at the start of the `k` tile, and their results are only needed at the end, so the global-memory latency is overlapped with the `BK` rank-1 updates in between.
+Turing has no instruction for copying global memory directly into shared memory (`cp.async` arrived with Ampere), so the next slice has to pass through registers on its way there: an `LDG` brings it into registers, and an `STS` writes it to `As[nxt]` and `Bs[nxt]`. The `LDG`s are issued at the start of the `k` tile, and their results are only needed at the end, so the global-memory latency is overlapped with the `BK` rank-1 updates in between.
 
-> On Ampere and later, `cp.async` copies from global memory to shared memory without going through registers.
-
-SMEM double buffering doesn't just double the shared memory footprint, it also adds to the register budget per thread. Turing has no instruction for copying global memory directly into shared memory (`cp.async` arrived with Ampere), so every thread loads its share of the next slice into registers with `LDG`, and only writes it to shared memory with `STS` after computing on the current slice. A slice holds `128 × BK` floats of `A` and `BK × 128` floats of `B`, so with `256` threads per CTA each thread stages `BK / 2` floats of each, or **`BK` registers per thread**, live for the entire `k` tile. At `BK = 8`, that's `2,048` floats per slice and `8` floats per thread, issued as two `LDG.128` instructions (one for `A`, one for `B`). Luckily, the `8×8` thread tile leaves room for these: `64` accumulators, `32` operand registers, `8` staging registers and about `24` for bookkeeping come to about `128` registers per thread, exactly each CTA's half of the register file (`32,768` registers for `256` threads). But that leaves no slack for a deeper slice. Registers are allocated in chunks of `8` per thread, so going from `BK = 8` to `BK = 16` adds `8` more staging registers, takes the kernel to `136`, and pushes the CTA past its half of the register file, costing us the second CTA.
+Those staging registers are live for the entire `k` tile, so double buffering adds to the register budget as well as the shared memory footprint. A slice holds `128 × BK` floats of `A` and `BK × 128` floats of `B`, so with `256` threads per CTA each thread stages `BK / 2` floats of each, or **`BK` registers per thread** — at `BK = 8`, `8` floats, issued as two `LDG.128` instructions (one for `A`, one for `B`). The `8×8` thread tile leaves room for these: `64` accumulators, `32` operand registers (the current `k` step's `a` and `b`, plus the prefetched set for `k+1`), `8` staging registers and about `24` for bookkeeping estimate to roughly `128` registers per thread, about each CTA's half of the register file (`32,768` registers for `256` threads). That leaves little slack for a deeper slice: `BK = 16` would ask for `8` more staging registers, which would likely either spill or push the CTA past its half of the register file and cost us the second CTA.
 
 Is one `k` tile of compute enough to hide the load? One `k` tile of a `128×128` CTA at `BK = 8` is `128 × 128 × 8 = 131,072` FMAs. At `64` FMAs per cycle, that's `2,048` cycles for one CTA, or `4,096` cycles when two CTAs share the SM:
 
@@ -640,7 +634,7 @@ If the slice is stored into SMEM in the same row-major order, `As[m][k]` sits at
 
 That's a `4`-way bank conflict on every load of `A`, which raises the latency of each `LDS`, on top of the `4×` more load instructions. To fix this, `A` is typically **transposed** on its way from GMEM into SMEM, and stored as `As[k][m]` at address `k · 128 + m`. Column `k` of the `A` tile becomes row `k` of `As`, so a thread's `8` values are contiguous and come in with two `LDS.128`s. The lane groups now start `8` floats apart, in different banks, and the conflicts are gone. From the compute loop's point of view, `A` now looks exactly like `B`: one contiguous row per `k` step.
 
-> That argument reads the source, and the hardware never sees the source. `ptxas` fully unrolls the `k` loop and is free to merge a thread's scalar reads across those steps into vector loads of its own, which changes which addresses share an instruction and therefore the conflicts. The kernel evaluation disassembles both versions to see what it actually did.
+> `ptxas` fully unrolls the `k` loop and can merge a thread's scalar reads across those steps into vector loads, which changes the bank conflict behaviour. The [Kernel Evaluation](#kernel-evaluation) section explores this.
 
 ![Two 32-bank grids side by side, showing where one warp's A operands land under the 4 by 8 lane grid. Stored row-major as As at m k, address m times 8 plus k, the four lanes that own different rows read addresses 0, 64, 128 and 192 for a0 at k equals 0; all four are multiples of 32, so all four land in bank 0 and the load is serialized into 4 wavefronts, and because the 8 values a thread needs are 8 floats apart they also need 8 separate LDS.32 instructions. Stored transposed as As at k m, address k times 128 plus m, the same four lane groups start at 0, 8, 16 and 24, landing in banks 0, 8, 16 and 24, and each group's 8 values are contiguous, so one wavefront serves the request and 2 LDS.128 instructions replace the 8 LDS.32](./a-transpose-banks.png)
 
@@ -686,7 +680,7 @@ __shared__ float As[2][BK][BM + APAD];
 
 The address of `As[k][m]` becomes `k · (BM + APAD) + m`, so two lanes writing rows `k` and `k + 4` of the same column `m` are now `4 · (BM + APAD)` floats apart instead of `4 · BM`.
 
-How much padding? The smallest value that breaks the conflict is `PAD = 1`. With a stride of `129` floats, rows `k` and `k + 4` are `4 × 129 = 516` floats apart, which is `4` banks rather than `0`. But a row is then `129 × 4 = 516 bytes`, which is not a multiple of `16`, so the start of a row is only 4-byte aligned for odd `k`, and `LDS.128` needs a 16-byte aligned address. Padding by `1` would buy back one wavefront on the store side and cost `4×` the instructions on the read side. That is the wrong trade, for the same reason the transpose itself was a good one: each value of `A` is stored once per `k` tile and read at every `k` step.
+How much padding? The smallest value that breaks the conflict is `PAD = 1`. With a stride of `129` floats, rows `k` and `k + 4` are `4 × 129 = 516` floats apart, which is `4` banks rather than `0`. But a row is then `129 × 4 = 516 bytes`, which is not a multiple of `16`, so the start of a row is only 4-byte aligned for odd `k`, and `LDS.128` needs a 16-byte aligned address.
 
 `PAD = 4` keeps the alignment. A row is `132` floats, or `528 bytes`, still a multiple of `16`, so every row of `As` starts 16-byte aligned and `LDS.128` works exactly as before. And rows `k` and `k + 4` are now `4 × 132 = 528` floats apart, which is `16 × 32 + 16`: `16` banks apart.
 
@@ -697,45 +691,19 @@ How much padding? The smallest value that breaks the conflict is `PAD = 1`. With
 | …          | …                         | …           | …                         | …           |
 | 15         | 15                        | 15 ✗        | 15                        | 31          |
 
-The cost is `BK × APAD × 4 = 128 bytes` per buffer, or `256 bytes` per CTA with double buffering, against the `16 KB` the slices already take. That is nothing at `2` CTAs per SM, where shared memory is not what limits occupancy anyway.
+The cost is `BK × APAD × 4 = 128 bytes` per buffer, or `256 bytes` per CTA with double buffering, against the `16 KB` the slices already take. That is not a concern when shared memory capacity isn't what limits the occupancy.
 
 What padding does cost is index math. A padded buffer is `BK × (BM + APAD) × 4 = 4,224 bytes`, which is not a power of two, so selecting between the two buffers with a runtime index can no longer be a shift. It becomes an integer multiply, and on Turing an `IMAD` issues on the same pipe as an `FFMA`. Getting rid of those multiplies is worth a kernel of its own in the kernel evaluation.
 
 ### Swizzling
 
-Swizzling leaves the tile exactly `BM` floats wide and permutes the columns instead. The physical column that a logical `(k, m)` lands at is `m` XOR-ed with a few bits taken from `k`:
-
-```c
-// logical As[k][m]  ->  physical As[k][m ^ (((k >> 2) & 1) << 4)]
-```
-
-For `k = 0…3` nothing moves. For `k = 4…7`, bit `4` of the column index flips, which slides the value `16` floats, and therefore `16` banks, sideways. That is precisely the offset padding bought, without spending a byte: rows `k` and `k + 4` of the same logical column `m` now sit at physical columns `m` and `m ^ 16`, which are `16` banks apart, and the `2`-way store conflict is gone.
-
-The XOR has to be applied on both sides. A reader asking for `As[k][m]` must compute the same physical column, or it will read someone else's value. Two properties make that cheap:
-
-- **It is its own inverse.** The same expression serves the store and the load, so there is one mapping to get right rather than two.
-- **It preserves 4-float alignment.** Only bit `4` of `m` ever changes, and bits `0–1` are left alone, so an aligned group of `4` consecutive floats moves as a whole and stays aligned. `LDS.128` and `STS.128` still work.
-
-The second property is what rules out XOR-ing with the low bits of `k` instead. Flipping bit `0` or `1` of `m` would scatter the four floats of a `float4` across the row and force everything back to scalar accesses.
-
-|                       | Padding (`PAD = 4`)                                                      | Swizzling                                                 |
-| --------------------- | ------------------------------------------------------------------------ | --------------------------------------------------------- |
-| Extra shared memory   | `256 bytes` per CTA                                                      | none                                                      |
-| Store bank conflicts  | gone                                                                     | gone                                                      |
-| `LDS.128` / `STS.128` | preserved                                                                | preserved                                                 |
-| Index math            | none in the inner loop, but the buffer stride stops being a power of two | a shift, a mask and an XOR on every shared-memory address |
-
-![Where the 32 lanes of one warp land on the 32 shared-memory banks on the first of the four transposed stores, under three layouts. At stride 128 the lanes crowd into banks 0 to 15, two to a bank, leaving banks 16 to 31 untouched and serializing the store into 2 wavefronts. Padding the rows to 132 floats moves the lanes writing row k equals 4 up by 16 banks, so all 32 banks serve exactly one lane and the store takes 1 wavefront. XOR-swizzling the column index achieves the same spread without spending a byte, at the cost of a shift, a mask and an XOR on every access](./smem-layout.png)
-
-So which one? Padding costs shared memory and swizzling costs issue slots. Our `128×128` CTA at `BK = 8` is bound by the register file at `2` CTAs per SM, and its `16 KB` of slices leave shared memory with room to spare, so the `256 bytes` padding asks for are free. The arithmetic swizzling asks for is not: every shift, mask and XOR is an overhead slot, and as we saw in [Issue Slot Efficiency](#issue-slot-efficiency), those are exactly the slots we have been trying to give back to the FFMAs. **When shared memory is not what limits the occupancy, pad.** Swizzling earns its keep in the opposite case, when a deeper `BK` or a bigger tile has already spent the shared memory budget and there is nothing left over to pad with.
-
-> Shared memory layout is the one optimization in this post that changes no arithmetic and moves no extra bytes. It only decides which bank each value lands in, and the entire benefit is wavefronts that are not replayed. We will use padding for the rest of this blog.
+Swizzling is the alternative: instead of widening the tile, it permutes the address mapping so that the conflicting rows land in different banks, typically by XOR-ing a few bits of `k` into the column index. It spends no shared memory, but every access pays a shift, a mask and an XOR. Since shared memory capacity is not what limits our occupancy, we use padding for the rest of this blog and avoid the extra arithmetic, which would otherwise eat into issue slot efficiency.
 
 ## Wave Quantization
 
 Everything so far has been about keeping one SM busy. This section is about keeping all `40` of them busy.
 
-A kernel launch is a bag of CTAs. The GPU does not run them all at once; it runs as many as fit, and starts a new one whenever a slot frees. How many fit is set by the smallest of four budgets — registers, shared memory, warps, and a hard cap on CTAs per SM — and for our kernel it is the register file, at `2` CTAs per SM. The number of CTAs the machine holds at any instant is therefore
+The number of CTAs the machine holds at any instant is
 
 $$
 \text{slots} = \text{SMs} \times \text{CTAs per SM} = 40 \times 2 = 80
@@ -743,7 +711,7 @@ $$
 
 and that set of `80` is called a **wave**.
 
-Nothing in the hardware makes CTAs run in lockstep. They are dispatched independently, and a finished CTA is replaced immediately. But every CTA here does exactly the same amount of work, `K / BK = 512` `k` tiles, so they all take the same time `T`, finish together, and the next `80` start together. Equal-length CTAs _produce_ wave behaviour even though the scheduler never imposes it.
+Nothing in the hardware makes CTAs run in lockstep. They are dispatched independently, and a finished CTA is replaced immediately. But every CTA here does exactly the same amount of work, `K / BK = 512` `k` tiles, so they all take the same time `T`, finish together, and the next `80` start together.
 
 The tiling then fixes the CTA count. A `128×128` tile over a `4096×4096` output is a `32×32` grid:
 
@@ -765,7 +733,7 @@ elapsed = 13 x T                work done = 12.8 x T
 waste = (13 - 12.8) / 13 = 1.54%
 ```
 
-The thirteenth round takes just as long as the first twelve. It has to: each of its `64` CTAs still walks the full `K`, so the round ends when the slowest of them ends, and `16` of the machine's `80` slots sit idle for its entire duration.
+The thirteenth round takes just as long as the first twelve.
 
 In general, for a launch of `W` waves,
 
@@ -773,17 +741,7 @@ $$
 \text{efficiency} = \frac{W}{\lceil W \rceil}
 $$
 
-which is a sawtooth: worst just above an integer, and exactly `100%` on one. This is **quantization**, not inefficiency. No instruction is wasted and no byte is re-read; `1024` simply does not divide by `80`. Change the matrix to `5120³` (`1,600` tiles, exactly `20` waves) and the problem disappears without touching a line of code, which is also why benchmarking at a single size can flatter or punish a kernel for reasons that have nothing to do with the kernel.
-
-At `4096³` the loss is `1.54%`, small enough to ignore through most of this post. It is the smaller problems that hurt. The `1024³` GEMM from the [One Big CTA or Two Small Ones?](#one-big-cta-or-two-small-ones) section is `8 × 8 = 64` CTAs, which is `0.8` of a single wave: the whole GEMM runs in one round with `16` of the `80` slots never used, an efficiency of `80%`.
-
-None of the obvious knobs fix this:
-
-- **Smaller tiles** give more, smaller CTAs and a finer quantum. But a `64×128` tile gives `2,048` tiles and, being half the size, twice as many slots, so it lands on `25.6` waves: the same `0.6` fractional part, for half the arithmetic intensity. Halving the tile moves the numerator and the denominator together.
-- **More CTAs per SM** would widen the wave, but registers bind at `2`. Forcing `3` means `85` registers per thread, and the `64` accumulators alone need more than that.
-- **Persistent CTAs**, launching exactly `80` and looping over tiles inside the kernel, remove the quantum entirely, but turn every tile transition into a software loop with its own prologue and make the `k`-loop bounds runtime values.
-
-What is left is the one degree of freedom the others leave alone. The number of tiles is fixed, their size is fixed, and how many fit is fixed. What is not fixed is **how long the leftover CTAs take**.
+Split-K is the optimization technique that improves this wave quantization.
 
 ### Split-K
 
@@ -833,24 +791,6 @@ Note that `S` depends on the machine, not just on the problem. `slots` is `2 × 
 There is also a floor on how finely `K` may be cut, because every split CTA pays fixed costs no matter how little work it does: a prologue load that nothing hides, and an epilogue over all `TM × TN` accumulators. Below some number of `k` steps those costs dominate the compute they are amortized over. At `4096³` the pieces are `512 / 5 ≈ 102` `k` tiles each, comfortably above that floor, but for a small `K` the right answer is to not split at all and keep the `1.54%`.
 
 Since `512` does not divide by `5`, the pieces are not all the same length: three get `102` `k` tiles and two get `103`. A round ends when its slowest member ends, so this costs about `1%` of a short round. Splitting the range by multiplying before dividing, `first = part · steps / S` and `last = (part + 1) · steps / S`, is what keeps the imbalance to one step and guarantees that every `k` step is covered exactly once.
-
-#### What It Costs
-
-Split-K is not free, and at this problem size it is close to not being worth it. Three things change.
-
-**The epilogue becomes atomic.** `S` CTAs write the same tile of `C`, so they cannot simply store; they have to add. And there is no vector atomic, so the `16` `STG.128`s a whole CTA's thread issues become `64` scalar read-modify-writes. Each one touches `4 bytes` of a `32-byte` sector, so the sector efficiency of the epilogue falls from `100%` to `25%`. Across the `64` leftover tiles that is `64 × 128 × 128 × 5 ≈ 5.2 M` atomic adds.
-
-Atomics also mean the tiles they target have to be zeroed before the kernel runs, since `atomicAdd` accumulates into whatever is already there. That is a separate `memset` over the leftover rows of `C`, `4 MiB` here, which Nsight Compute will not include when it times the kernel, so it has to be counted separately.
-
-> The alternative reduction is to give each piece its own buffer and run a second kernel to sum them. That trades the atomics for a full extra `M × N` write and read per piece, plus a launch. At this scale the atomics are cheaper; when `M × N` is small, the workspace version wins.
-
-**Five prologues instead of one.** Every CTA begins with a global load that no compute hides, because there is nothing in front of it to overlap with. Splitting a tile five ways pays that fixed cost five times.
-
-**Index math.** The mapping from CTA to work is no longer a rectangle, so the grid has to be 1-D, and the tile's row and column are recovered with a division and a modulo by `N / BN`. The GPU has no integer-divide instruction; the compiler expands these into a reciprocal sequence on the XU pipe, which our kernels have not touched until now. It is a prologue-only cost, amortized over a hundred iterations, and it also costs a few registers.
-
-Set those against the gain. The tail waste was `1.54%` of the runtime, and the mechanism that removes it spends a good part of that paying for itself — split-K is often described as if the waste were simply recovered, and at `4096³` it is not. The kernel evaluation puts numbers on both sides.
-
-The ratio inverts as the problem gets smaller. The gain scales with the fractional part of the wave count, and the cost scales with the number of output elements the atomics touch. A tall-skinny GEMM, with small `M` and `N` and a large `K`, has few tiles, so the machine may not fill even one wave without splitting, and few output elements, so there are few atomics to pay for. That is the regime split-K was invented for, and a `4096³` square GEMM is close to its worst case.
 
 ![Two SM-slot timelines. As launched, 1,024 CTAs over 80 slots run as 12 full rounds of 80 plus a thirteenth round of 64, which still takes a full T while 16 of the 80 slots sit idle: 13.0 T elapsed for 12.8 T of work, 1.54% wasted. With split-K the 960 whole tiles are untouched and the 64 leftovers are each cut 5 ways along K, giving 4 full rounds of 80 CTAs that each run a fifth as long, with an atomicAdd epilogue instead of a vector store: 12.8 T elapsed for 12.8 T of work. Below, the arithmetic that forces the split factor: 64 times 2, 3 and 4 give 1.6, 2.4 and 3.2 waves, while 64 times 5 gives exactly 4](./split-k-waves.png)
 
@@ -1744,7 +1684,7 @@ This kernel reaches 4.45 TFLOP/s, which is 0.45% faster than our previous kernel
 
 ### Performance Summary
 
-Every kernel below computes the same `4096³` FP32 GEMM, on the same T4, with the clock locked at 900 MHz. The baseline is the naive inner-product kernel at its best block shape (32 × 8).
+Clock locked at 900 MHz:
 
 | Kernel                           |  TFLOP/s | vs. naive | % of cuBLAS |
 | -------------------------------- | -------: | --------: | ----------: |
@@ -1760,4 +1700,23 @@ Every kernel below computes the same `4096³` FP32 GEMM, on the same T4, with th
 | **&nbsp;&nbsp;+ split-K**        | **4.45** | **9.89×** |  **100.2%** |
 | cuBLAS                           |     4.44 |     9.87× |      100.0% |
 
+With free-running clocks, our final kernel reaches 6.74 TFLOP/s at a sustained 1370 MHz, while cuBLAS reaches 6.05 TFLOP/s at a sustained 1230 MHz.
+
 ## Conclusion
+
+Starting from a naive kernel at 0.45 TFLOP/s, we reached 4.45 TFLOP/s on a T4 locked at 900 MHz, about 10× faster and on par with cuBLAS (4.44 TFLOP/s).
+
+The largest gains came from:
+
+- **Register and block tiling** (0.45 → 3.01)
+- **Removing shared-memory bank conflicts on B** (3.05 → 3.85)
+- **Double buffering** (3.85 → 4.27)
+
+The last few percent came from the pairs layout, removing address-computation `IMAD`s, and split-K.
+
+## References
+
+- Aleksa Gordić, [_Inside NVIDIA GPUs: Anatomy of high performance matmul kernels_](https://www.aleksagordic.com/blog/matmul)
+- Simon Boehm, [_How to Optimize a CUDA Matmul Kernel for cuBLAS-like Performance: a Worklog_](https://siboehm.com/articles/22/CUDA-MMM)
+- Amanzhol Salykov, [_Advanced Matrix Multiplication Optimization on NVIDIA GPUs_](https://salykova.github.io/sgemm-gpu)
+- NVIDIA developer forums, [_How to calculate the bank conflicts_](https://forums.developer.nvidia.com/t/how-to-calculate-the-bank-conflicts/374947/3)

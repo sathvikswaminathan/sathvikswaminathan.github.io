@@ -5,6 +5,7 @@
 //   ./gemm regtile 4096 20      one kernel by name
 //   ./gemm list                 print the ladder
 //   ./gemm prof regtile 4096    profiling mode: warm-ups + ONE profiled launch
+//   ./gemm soak regtile 4096 60 soak mode: that kernel alone for 60 seconds
 //
 // This file is linked into `gemm` (which also links every kernels/*.cu, so the
 // registry holds the whole ladder) and into each solo binary `bin/<kernel>`
@@ -370,6 +371,144 @@ static int prof_mode(int argc, char** argv) {
   return profile_one(*k, M);
 }
 
+// ---------------------------------------------------------------------------
+// Soak mode: one kernel, back to back, for a fixed wall-clock duration, with
+// nothing else on the GPU.
+//
+// This exists for the one question no counter answers: why two kernels that
+// take the same number of SM cycles sustain different clocks. That is a power
+// question, and power is measured from outside the process, by sampling the
+// driver while the kernel runs. Neither of the other two modes gives a sampler
+// anything to average over:
+//
+//   - the timed path runs cuBLAS, a device-to-host copy and a host-side
+//     verification between rows, so the GPU idles at exactly the moments the
+//     sampler is averaging, and every row's clock is contaminated by the row
+//     before it;
+//   - `prof` is one launch, ~20 ms at 4096^3, and `all 4096 20` is 0.4 s of
+//     GPU time -- both far shorter than the seconds the driver takes to ramp
+//     the clock up and then let the 70 W cap pull it back down. A number read
+//     during the ramp is the ramp, not the steady state.
+//
+// So soak allocates once, warms up, and then launches the one kernel until the
+// requested time is up. The process does nothing else: no reference, no copy,
+// no verification. Its own output is the sustained clock and throughput; the
+// power, temperature and throttle reasons alongside it come from nvidia-smi,
+// which `./colab.sh power` runs against this mode.
+//
+// Launches are enqueued in batches rather than one at a time so that the gap
+// between consecutive kernels is a queue pop rather than a host round trip --
+// the GPU has to be continuously busy for the cap to bind. The elapsed time
+// reported is GPU time accumulated from events, so the per-batch syncs do not
+// inflate the ms and deflate the TFLOP/s.
+// ---------------------------------------------------------------------------
+inline constexpr int kSoakBatch = 8;  // launches enqueued between syncs
+
+static int soak_one(const Kernel& k, int M, double seconds) {
+  if (!size_ok(k, M)) {
+    fprintf(stderr, "%s needs a size that is a multiple of %d; got %d\n", k.name,
+            k.align, M);
+    return 1;
+  }
+  int N = M, K = M;
+
+  float *dA, *dB, *dC;
+  CUDA_CHECK(cudaMalloc(&dA, size_t(M) * K * sizeof(float)));
+  CUDA_CHECK(cudaMalloc(&dB, size_t(K) * N * sizeof(float)));
+  CUDA_CHECK(cudaMalloc(&dC, size_t(M) * N * sizeof(float)));
+  // Nothing is verified here, and the FFMA count does not depend on the
+  // values. 0x3f3f3f3f is a finite normal float, so no operand is a
+  // denormal or a NaN -- both of which can change how much energy the FMA
+  // pipes draw, which is the quantity this mode exists to expose.
+  CUDA_CHECK(cudaMemset(dA, 0x3f, size_t(M) * K * sizeof(float)));
+  CUDA_CHECK(cudaMemset(dB, 0x3f, size_t(K) * N * sizeof(float)));
+  CUDA_CHECK(cudaMemset(dC, 0, size_t(M) * N * sizeof(float)));
+
+  for (int i = 0; i < kWarmupLaunches; i++) k.launch(M, N, K, dA, dB, dC);
+  CUDA_CHECK(cudaDeviceSynchronize());
+
+  cudaEvent_t start, stop;
+  CUDA_CHECK(cudaEventCreate(&start));
+  CUDA_CHECK(cudaEventCreate(&stop));
+
+  clockmon::Sampler clk;
+  clk.start();
+  const auto t0 = std::chrono::steady_clock::now();
+  double gpu_ms = 0.0;
+  long long launches = 0;
+  double wall = 0.0;
+  do {
+    CUDA_CHECK(cudaEventRecord(start));
+    for (int i = 0; i < kSoakBatch; i++) k.launch(M, N, K, dA, dB, dC);
+    CUDA_CHECK(cudaEventRecord(stop));
+    CUDA_CHECK(cudaEventSynchronize(stop));
+    float ms;
+    CUDA_CHECK(cudaEventElapsedTime(&ms, start, stop));
+    gpu_ms += ms;
+    launches += kSoakBatch;
+    wall = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0)
+               .count();
+  } while (wall < seconds);
+  clockmon::Sample s = clk.stop();
+  CUDA_CHECK(cudaGetLastError());
+
+  CUDA_CHECK(cudaEventDestroy(start));
+  CUDA_CHECK(cudaEventDestroy(stop));
+  CUDA_CHECK(cudaFree(dA));
+  CUDA_CHECK(cudaFree(dB));
+  CUDA_CHECK(cudaFree(dC));
+
+  const double ms = gpu_ms / double(launches);
+  const double tflops = 2.0 * M * N * K / (ms * 1e-3) / 1e12;
+  printf("soak %s at %d^3: %lld launches, %.1f s wall (%.1f s on the GPU), "
+         "%.2f ms each\n",
+         k.name, M, launches, wall, gpu_ms / 1e3, ms);
+  printf("  %.2f TFLOP/s at SM %s MHz  -> %s TF/GHz\n", tflops, clock_str(s),
+         per_ghz_str(tflops, s));
+  if (s.ok())
+    printf("  SM clock %u MHz median over %d samples (min %u, max %u)\n",
+           s.median, s.n, s.lo, s.hi);
+  // One machine-readable line, so the power report can join these numbers to
+  // the nvidia-smi log it sampled alongside them without reparsing the prose.
+  printf("SOAK,%s,%d,%lld,%.3f,%.4f,%.4f,%u,%u,%u\n", k.name, M, launches, wall,
+         ms, tflops, s.median, s.lo, s.hi);
+  fflush(stdout);
+  return 0;
+}
+
+// `soak [kernel] [size] [seconds]`. As in `prof`, a solo binary may omit the
+// name. Seconds defaults to 60: long enough that a T4 has reached whatever
+// clock the cap lets it hold, and short enough to run four of them per side.
+static int soak_mode(int argc, char** argv) {
+  const Kernel* k = nullptr;
+  int M = 4096;
+  double seconds = 60.0;
+  int i = 2;
+  if (i < argc && !is_int(argv[i])) {
+    k = find_kernel(argv[i++]);
+    if (!k) return 1;
+  } else if (ladder().size() == 1) {
+    k = &ladder()[0];
+  } else {
+    fprintf(stderr, "usage: soak <kernel> [size] [seconds]   (this binary has "
+                    "%zu kernels)\n",
+            ladder().size());
+    return 1;
+  }
+  if (i < argc) M = atoi(argv[i++]);
+  if (i < argc) seconds = atof(argv[i++]);
+  if (M <= 0 || M % 8 != 0) {
+    fprintf(stderr, "size must be a positive multiple of 8; got %d\n", M);
+    return 1;
+  }
+  if (seconds <= 0) {
+    fprintf(stderr, "seconds must be positive; got %s\n", argv[i - 1]);
+    return 1;
+  }
+  clockmon::init();
+  return soak_one(*k, M, seconds);
+}
+
 int main(int argc, char** argv) {
   if (ladder().empty()) {
     fprintf(stderr, "no kernels registered -- link at least one kernels/*.cu\n");
@@ -388,6 +527,7 @@ int main(int argc, char** argv) {
   }
 
   if (which == "prof") return prof_mode(argc, argv);
+  if (which == "soak") return soak_mode(argc, argv);
 
   int M = argc > 2 ? atoi(argv[2]) : 4096;
   int iters = argc > 3 ? atoi(argv[3]) : 20;

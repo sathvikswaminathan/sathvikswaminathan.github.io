@@ -84,6 +84,24 @@
 #                                         (nvdisasm -g -gi) -> reports/
 #     ./colab.sh dmon [SECONDS]           power / thermal throttling live
 #
+#   POWER
+#     ./colab.sh power [SECONDS] [SIZE]   why two kernels at the same cycle
+#                                         count sustain different clocks
+#     ./colab.sh power-report [CSV...]    re-print the table from fetched logs
+#
+#   `power` is the experiment behind the clock gap. Unlocked, the final kernel
+#   holds ~1370 MHz and cuBLAS ~1230, and that ratio is the entire throughput
+#   difference -- their SM cycle counts are 0.15% apart, so per cycle they are
+#   tied. ncu cannot say why: a kernel held down by the 70 W cap has the same
+#   counters as one that is not, and simply takes longer. So each kernel is
+#   soaked alone for $SECONDS while nvidia-smi samples clock, watts, temperature
+#   and the driver's throttle reasons, first with the clock free (what limits
+#   it?) and then with both pinned to 900 MHz (at the same clock and the same
+#   throughput, who draws more?). The second is the decisive one. Runs start
+#   from the same temperature and the kernel order alternates between repeats.
+#   Budget 25-45 minutes at the defaults; COLAB_POWER_REPS and
+#   COLAB_POWER_KERNELS change the shape.
+#
 #   The ncu/ncu-all tables are not raw counter dumps. ncu_table.py adds two
 #   sections above the counters: `derived`, the quantities the post actually
 #   quotes (eta, achieved DRAM GB/s, L1 and L2 hit rates, sectors per request
@@ -1154,6 +1172,185 @@ PY
       echo '(watch pviol/tviol: nonzero = throttled. pwr vs the cap and a'
       echo ' steady pclk are the corroborating columns)'
       nvidia-smi dmon -s pucvm -d 1 -c $secs"
+    ;;
+
+  # ---------------------------------------------------------------------------
+  # The paired power experiment.
+  #
+  # Unlocked, double_buffer_balanced sustains ~1370 MHz and cuBLAS ~1230, and
+  # the whole 6.74-vs-6.05 TFLOP/s gap is that ratio: the two kernels take the
+  # same number of SM cycles (27.88 M vs 27.92 M, 0.15% apart), so per cycle
+  # they are tied and only the clock differs. The standing hypothesis is power
+  # -- a 70 W cap, and the kernel that spends less energy per cycle gets to
+  # boost higher. No ncu counter can confirm or refute that. A kernel held
+  # down by the cap has the same counters as one that is not and merely takes
+  # longer, so this has to be measured from outside the process.
+  #
+  # Two tests, in this order:
+  #
+  #   free   clocks released (nvidia-smi -rgc). Says what limits the clock.
+  #          Power pinned at the cap with sw_power_cap active = the cap binds.
+  #          A thermal flag = heat, in whole or in part. Neither = the power
+  #          story is wrong and the clocks differ for some other reason.
+  #   900    both kernels pinned to the same clock. This is the decisive one:
+  #          same clock, same throughput, so any difference in watts is a
+  #          difference in energy per unit of work. If cuBLAS draws clearly
+  #          more here, that is why it cannot hold 1370 MHz. If the two draw
+  #          the same, the hypothesis is dead and the post should say so.
+  #
+  # Fairness, since this is a measurement of the cooling as much as the chip:
+  #   - every soak starts from the same temperature, not merely "a similar"
+  #     one -- the runtime idles down to the baseline taken before the first
+  #     run, or waits out $COOL_MAX seconds trying;
+  #   - the order of the two kernels alternates between repeats, so a bias
+  #     from running second (hotter card) cancels instead of accumulating;
+  #   - $REPS repeats per condition, defaulting to 3;
+  #   - the sampled window is the soak and nothing else. `soak` mode exists
+  #     for this: no cuBLAS reference, no copy back, no host-side verify, so
+  #     there are no idle stretches inside the average. Setup is outside the
+  #     sampled region entirely.
+  #
+  # Samples land in one combined CSV rather than a file per run, because the
+  # only thing anyone does with them is group by (test, kernel) -- and 24
+  # separate downloads over this websocket is its own kind of flaky.
+  # tools/power_report.py does that grouping and prints the verdict.
+  #
+  #   ./colab.sh power [SECONDS] [SIZE]
+  #   COLAB_POWER_REPS=5 COLAB_POWER_KERNELS="double_buffer_ptr cublas" \
+  #     ./colab.sh power
+  #
+  # Budget it: 2 tests x $REPS repeats x 2 kernels x ($SECONDS + a cool-down)
+  # is 25-45 minutes at the defaults, all of it on a Colab session that is
+  # billing the whole time.
+  # ---------------------------------------------------------------------------
+  power)
+    secs="${2:-60}"; size="${3:-4096}"
+    kernels="${COLAB_POWER_KERNELS:-double_buffer_balanced cublas}"
+    reps="${COLAB_POWER_REPS:-3}"
+    cool_max="${COLAB_POWER_COOL_MAX:-180}"
+    do_build gemm
+    remote "SM_LOCK_FILE=$REMOTE_DIR/.sm_lock
+      $clock_lock$clock_watch
+      cd $REMOTE_DIR || exit 1
+
+      SECS=$secs; SIZE=$size; REPS=$reps; COOL_MAX=$cool_max
+      KERNELS='$kernels'
+      set -- \$KERNELS
+      KA=\$1; KB=\${2:?power needs two kernels to compare}
+
+      # A session lock set by './colab.sh lock' has to be out of the way for
+      # the free-running test, and put back when we are done, so this command
+      # does not silently change the state every later run inherits.
+      SAVED_LOCK=''
+      [ -s \"\$SM_LOCK_FILE\" ] && SAVED_LOCK=\$(cat \"\$SM_LOCK_FILE\")
+
+      gpu() { nvidia-smi --query-gpu=\$1 --format=csv,noheader,nounits 2>/dev/null | head -1 | tr -d ' '; }
+
+      # Idle until the card is back at the baseline it started from. Returns
+      # either way -- a T4 under a Colab chassis does not always get there,
+      # and a run that starts 3C hot and says so beats no run at all.
+      BASE=''
+      cool_down() {
+        local tgt t waited=0
+        tgt=\$((BASE + 3))
+        while :; do
+          t=\$(gpu temperature.gpu)
+          [ -z \"\$t\" ] && return 0
+          if [ \"\$t\" -le \"\$tgt\" ]; then
+            echo \"[power] idle at \${t}C after \${waited}s (baseline \${BASE}C)\"
+            return 0
+          fi
+          if [ \"\$waited\" -ge \"\$COOL_MAX\" ]; then
+            echo \"[power] WARM START: \${t}C after \${COOL_MAX}s idle, baseline \${BASE}C.\"
+            echo \"[power] Note it against this row -- it is the one thing the\"
+            echo \"[power] alternating order does not cancel.\"
+            return 0
+          fi
+          sleep 5; waited=\$((waited + 5))
+        done
+      }
+
+      # One soak, sampled. \$1 test label, \$2 kernel, \$3 repeat number.
+      # The sampler is the same one run/bench use (clock, temp, power and the
+      # driver's throttle reasons, every 250 ms); clock_report prints its
+      # verdict inline, and the raw rows are tagged and appended to the
+      # combined CSV for tools/power_report.py.
+      run_one() {
+        local lab=\$1 k=\$2 rep=\$3 raw out
+        raw=power.\$lab.\$k.\$rep.csv
+        out=soak.\$lab.\$k.\$rep.txt
+        echo
+        echo \"=== [\$lab] \$k, repeat \$rep of \$REPS ===\"
+        cool_down
+        clock_start \"\$raw\"
+        ./gemm soak \"\$k\" \"\$SIZE\" \"\$SECS\" 2>&1 | tee \"\$out\"
+        local rc=\${PIPESTATUS[0]}
+        clock_report
+        [ \"\$rc\" -eq 0 ] || { echo \"[power] soak failed (rc \$rc)\"; return \$rc; }
+        # Strip only the space nvidia-smi puts after each comma: 'Not Active'
+        # has to survive as one field, and clock_throttle matches it whole.
+        awk -F, -v l=\"\$lab\" -v k=\"\$k\" -v r=\"\$rep\" \\
+          '{ gsub(/, +/, \",\"); print l \",\" k \",\" r \",\" (NR-1)*0.25 \",\" \$0 }' \\
+          \"\$raw\" >> power.samples.csv
+        grep '^SOAK,' \"\$out\" | sed \"s/^SOAK,/\$lab,\$rep,/\" >> power.soak.csv
+      }
+
+      # Both kernels, swapping which goes first on every other repeat.
+      round() {
+        local lab=\$1 rep=\$2
+        if [ \$((rep % 2)) -eq 1 ]; then
+          run_one \"\$lab\" \"\$KA\" \"\$rep\" && run_one \"\$lab\" \"\$KB\" \"\$rep\"
+        else
+          run_one \"\$lab\" \"\$KB\" \"\$rep\" && run_one \"\$lab\" \"\$KA\" \"\$rep\"
+        fi
+      }
+
+      echo 'lock,kernel,rep,t_s,sm_mhz,temp_c,power_w,sw_power_cap,hw_slowdown,sw_thermal' > power.samples.csv
+      echo 'lock,rep,kernel,size,launches,wall_s,ms,tflops,mhz_med,mhz_lo,mhz_hi' > power.soak.csv
+
+      nvidia-smi --query-gpu=name,power.limit,clocks.max.sm --format=csv
+      sleep 10
+      BASE=\$(gpu temperature.gpu)
+      echo \"[power] idle baseline \${BASE}C; every soak starts within 3C of it\"
+
+      # Test 1 -- free-running. -rgc clears any lock, including a session one.
+      echo; echo '################ TEST 1: free-running clocks ################'
+      nvidia-smi -rgc >/dev/null 2>&1 || echo '[power] -rgc refused; the clock may already be pinned'
+      LOCK_WANT=''; LOCK_INHERITED=''
+      rep=1; while [ \$rep -le \$REPS ]; do round free \$rep; rep=\$((rep + 1)); done
+
+      # Test 2 -- both kernels pinned to the same clock. clock_lock reads the
+      # lock back at idle; clock_report checks it against the samples taken
+      # under load, which is the check that matters -- the driver accepts a
+      # lock the cap then undercuts.
+      echo; echo '################ TEST 2: SM clock locked to 900 MHz ################'
+      clock_lock 900
+      rep=1; while [ \$rep -le \$REPS ]; do round lock900 \$rep; rep=\$((rep + 1)); done
+
+      nvidia-smi -rgc >/dev/null 2>&1 || true
+      if [ -n \"\$SAVED_LOCK\" ]; then
+        nvidia-smi -lgc \"\$SAVED_LOCK,\$SAVED_LOCK\" >/dev/null 2>&1 &&
+          echo \"[power] session lock restored to \$SAVED_LOCK MHz\"
+      fi
+      echo; echo '[power] done'
+      wc -l power.samples.csv power.soak.csv"
+    fetch "power.samples.csv" || true
+    fetch "power.soak.csv" || true
+    stamp="$(date +%Y%m%d-%H%M%S)"
+    for f in power.samples.csv power.soak.csv; do
+      [ -f "$REPORTS/$f" ] && cp "$REPORTS/$f" "$REPORTS/${f%.csv}.$stamp.csv" &&
+        echo "   archived -> reports/${f%.csv}.$stamp.csv"
+    done
+    if [ -f "$REPORTS/power.samples.csv" ]; then
+      echo
+      python3 "$HERE/tools/power_report.py" "$REPORTS/power.samples.csv" \
+        "$REPORTS/power.soak.csv" || true
+    fi
+    ;;
+
+  power-report)
+    python3 "$HERE/tools/power_report.py" \
+      "${2:-$REPORTS/power.samples.csv}" "${3:-$REPORTS/power.soak.csv}"
     ;;
 
   ncu-rep)
