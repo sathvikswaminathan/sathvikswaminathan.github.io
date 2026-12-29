@@ -14,8 +14,8 @@ description: GPUs are equipped with a tremendous amount of compute and a tiered 
 
 I am writing this post to make sure I have a fundamental understanding of how different optimization techniques squeeze every FLOP out of the CUDA cores on a T4 GPU. I have read some excellent blog posts on this topic, particularly:
 
-- Aleksa Gordić, [_Inside NVIDIA GPUs: Anatomy of high performance matmul kernels_](https://www.aleksagordic.com/blog/matmul)
-- Simon Boehm, [_How to Optimize a CUDA Matmul Kernel for cuBLAS-like Performance: a Worklog_](https://siboehm.com/articles/22/CUDA-MMM) 
+- Aleksa Gordić's [_Inside NVIDIA GPUs: Anatomy of high performance matmul kernels_](https://www.aleksagordic.com/blog/matmul)
+- Simon Boehm's [_How to Optimize a CUDA Matmul Kernel for cuBLAS-like Performance: a Worklog_](https://siboehm.com/articles/22/CUDA-MMM) 
 
 whose writing style and way of explaining things have been a huge inspiration for this post.
 
