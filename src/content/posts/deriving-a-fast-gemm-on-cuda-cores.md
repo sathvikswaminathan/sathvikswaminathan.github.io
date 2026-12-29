@@ -52,7 +52,6 @@ The post first lays the groundwork for the different optimization techniques and
 | Documented boost clock                   | 1.59 GHz                           |
 | **Clock used throughout this post**      | **0.90 GHz**                       |
 | Peak FP32 throughput at 0.90 GHz         | 4.608 TFLOP/s                      |
-| DRAM                                     | 16 GB GDDR6                        |
 | DRAM bandwidth                           | 320 GB/sec peak, ~220 GB/sec achieved |
 | L2 cache                                 | 4 MB                               |
 | Registers per SM                         | 65,536                             |
@@ -560,7 +559,7 @@ Is one `k` tile of compute enough to hide the load? One `k` tile of a `128×128`
 cycle     0       : issue LDGs for slice t+1           (overhead, ~4 instructions)
 cycle     0-4095  : BK rank-1 updates on slice t        (useful)
                     slice t+1's LDGs are back by ~190 on an L2 hit,
-                    ~300 on an L2 miss, ~620 if the TLB misses too,
+                    ~300 on an L2 miss,
                     all long before the k tile ends
 cycle  ~4096      : STS into As[nxt], Bs[nxt], barrier
 -------------------------------------------------------------
