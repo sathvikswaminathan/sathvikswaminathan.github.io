@@ -232,7 +232,8 @@ DERIVED = [
      lambda g, m: div(g("gpc__cycles_elapsed.avg.per_second"), 1e9)),
 
     # The T4's FFMA pipe takes one warp instruction every other cycle, so the
-    # available issue slots are cycles/2 -- see GUIDE.md section 6.
+    # available issue slots are cycles/2 -- see the post's Issue Slot
+    # Efficiency section.
     ("eta  (FMA warp inst / issue slot)", "",
      lambda g, m: div(g("smsp__inst_executed_pipe_fma.sum"),
                       div(g("smsp__cycles_elapsed.sum"), 2))),

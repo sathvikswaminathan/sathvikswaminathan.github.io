@@ -24,7 +24,7 @@
 //   REGISTER_KERNEL(10, "mykernel", "Some Section", "32x8 block", 32,
 //                   mykernel::launch);
 //
-// See GUIDE.md for the long version.
+// See README.md for the long version.
 #pragma once
 
 #include <cuda_runtime.h>

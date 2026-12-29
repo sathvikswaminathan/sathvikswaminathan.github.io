@@ -19,7 +19,9 @@ I am writing this post to make sure I have a fundamental understanding of how di
 
 However, I could not find posts that carefully explain, with analysis, why certain parameters such as tile sizes are chosen for high-performance kernels. This post records my attempt to understand that, while building up each optimization technique and checking it against performance counters. I am new to this area, so if you find any mistakes, feel free to leave a comment below or email me at sathvikswaminathan@gmail.com.
 
-> **Note:** Tensor cores are out of scope here; the focus is entirely on kernels built on CUDA cores.
+The code for all the kernels is at [`cuda/kernels`](https://github.com/sathvikswaminathan/sathvikswaminathan.github.io/tree/main/cuda/kernels).
+
+> Tensor cores are out of scope here; the focus is entirely on kernels built on CUDA cores.
 
 GPUs have several levels of memory, each slower than the one before: the register file, shared memory (SMEM)/L1 cache, L2 cache and global memory (GMEM, i.e. DRAM). The compute cores stall if they fetch data from the slower levels too often, or if inefficient access patterns, such as shared-memory bank conflicts or uncoalesced global loads, slow down memory requests. The fix is to reuse data in the faster levels as much as possible before it is removed, and to avoid conflicts when accessing it. This keeps the compute cores fed from the fastest level with as few stalls as possible.
 
@@ -39,7 +41,7 @@ Before diving into the derivations, here is a summary of the final results.
 
 The post first lays the groundwork for the different optimization techniques and reasons through why certain tile sizes are typically chosen. It then evaluates kernels built with those values against the hardware reference numbers below:
 
-|                                          | T4                                 |
+|                                          |                                    |
 | ---------------------------------------- | ---------------------------------- |
 | Architecture                             | Turing (`sm_75`)                   |
 | SMs                                      | 40                                 |

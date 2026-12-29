@@ -34,3 +34,7 @@ compose.override.yaml
 
 # local publish helper (hardcoded paths, not for the public repo)
 publish.sh
+
+# python
+__pycache__/
+*.pyc

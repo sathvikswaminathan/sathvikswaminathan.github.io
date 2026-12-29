@@ -47,21 +47,12 @@ KERNELS = [
 ]
 
 fig, ax = plt.subplots(figsize=(15.0, 7.6), dpi=150)
-fig.subplots_adjust(left=0.062, right=0.985, top=0.835, bottom=0.205)
+fig.subplots_adjust(left=0.062, right=0.985, top=0.878, bottom=0.205)
 
 fig.text(
     0.5,
-    0.955,
-    "Each optimization, and what it was worth",
-    ha="center",
-    va="center",
-    fontsize=25,
-    fontweight="bold",
-)
-fig.text(
-    0.5,
-    0.902,
-    "Tesla T4 at 0.90 GHz, 4096³ FP32 GEMM — from 10% of cuBLAS to 100%",
+    0.935,
+    "Tesla T4 at 0.90 GHz, 4096³ FP32 GEMM — from 10% of cuBLAS to just past it",
     ha="center",
     va="center",
     fontsize=14,
@@ -107,7 +98,10 @@ for x, (name, tf, _) in zip(xs, KERNELS):
     ax.text(
         x,
         -0.72,
-        f"{tf / CUBLAS * 100:.0f}%",
+        # One decimal, not zero: at .0f both the pointer kernel (99.77%) and
+        # split-K (100.22%) print as "100%", which hides the only thing that
+        # separates them — split-K is the one that actually passes cuBLAS.
+        f"{tf / CUBLAS * 100:.1f}%",
         ha="center",
         va="top",
         fontsize=11,
