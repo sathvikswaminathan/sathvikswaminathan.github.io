@@ -12,17 +12,18 @@ tags:
 description: GPUs are equipped with a tremendous amount of compute and a tiered memory architecture. How data is placed and accessed across these tiers determines how much of that compute is actually used.
 ---
 
-Matrix multiplication, the workload that dominates GPU time in deep learning, runs far slower than the hardware allows when written the straightforward way. The GPU doesn't lack compute; its cores sit idle, waiting for data to arrive.
+I am writing this post to make sure I have a fundamental understanding of how different optimization techniques squeeze every FLOP out of the CUDA cores on a T4 GPU. I have read some excellent blog posts on this topic, particularly:
 
-GPUs have a tiered memory hierarchy, with each level slower than the one before it: the register file, shared memory (SMEM)/L1 cache, L2 cache, and global memory (GMEM, i.e. DRAM). The compute cores stall if data is fetched from the slower tiers too often, or if memory requests are slowed by inefficient access patterns such as shared-memory bank conflicts or uncoalesced global loads. The fix is to organize data across these tiers so that anything loaded into a faster tier is reused as many times as possible before it is evicted, and to arrange accesses so that they are conflict-free. That way, the compute cores are fed from the fastest tier with as few memory stalls as possible.
+- Aleksa Gordić, [_Inside NVIDIA GPUs: Anatomy of high performance matmul kernels_](https://www.aleksagordic.com/blog/matmul)
+- Simon Boehm, [_How to Optimize a CUDA Matmul Kernel for cuBLAS-like Performance: a Worklog_](https://siboehm.com/articles/22/CUDA-MMM), whose writing style and way of explaining things have been a huge inspiration for this post
 
-This post walks through these optimization techniques and the reasoning behind choosing tile sizes for the NVIDIA Tesla T4.
+However, I could not find posts that carefully explain, with analysis, why certain parameters such as tile sizes are chosen for high-performance kernels. This post records my attempt to understand that, while building up each optimization technique and checking it against performance counters. I am fairly new to this area, so if you find any mistakes, feel free to leave a comment below or email me at sathvikswaminathan@gmail.com.
 
 > **Note:** Tensor cores are out of scope here; the focus is entirely on kernels built on CUDA cores.
 
-Throughout this post, we consider an FP32 matrix multiply `C = A × B`, where `A` is `M×K`, `B` is `K×N`, and `C` is `M×N`, with `M = N = K = 4096`.
+GPUs have several levels of memory, each slower than the one before: the register file, shared memory (SMEM)/L1 cache, L2 cache and global memory (GMEM, i.e. DRAM). The compute cores stall if they fetch data from the slower levels too often, or if inefficient access patterns, such as shared-memory bank conflicts or uncoalesced global loads, slow down memory requests. The fix is to reuse data in the faster levels as much as possible before it is removed, and to avoid conflicts when accessing it. This keeps the compute cores fed from the fastest level with as few stalls as possible.
 
-For benchmarking purposes, the T4's SM clock is locked at **`900 MHz`**.
+Throughout this post, we consider an FP32 matrix multiply `C = A × B`, where `A` is `M×K`, `B` is `K×N`, and `C` is `M×N`, with `M = N = K = 4096`. For benchmarking purposes, the T4's SM clock is locked at **`900 MHz`**.
 
 At that clock, the peak FP32 throughput is
 
@@ -32,7 +33,11 @@ At that clock, the peak FP32 throughput is
 = 4.608 x 10¹² FLOPs/sec
 ```
 
-Here are the numbers that we will keep coming back to:
+Before diving into the derivations, here is a summary of the final results.
+
+![Throughput of every kernel in this post on a Tesla T4 at 0.90 GHz for a 4096³ FP32 GEMM, as bars against the 4.44 TFLOP/s cuBLAS baseline. The inner product kernel manages 0.45 TFLOP/s, 10% of cuBLAS. Register and block tiling takes it to 3.01, the A transpose to 2.99, padding to 3.05 and a conflict-free B layout to 3.85. Warp tiling dips to 3.69, SMEM double buffering reaches 4.27, the pairs layout 4.39, pointer arithmetic 4.43, and split-K finishes at 4.45 TFLOP/s, slightly past cuBLAS](./performance-summary.png)
+
+The post first lays the groundwork for the different optimization techniques and reasons through why certain tile sizes are typically chosen. It then evaluates kernels built with those values against the hardware reference numbers below:
 
 |                                          | T4                                 |
 | ---------------------------------------- | ---------------------------------- |
