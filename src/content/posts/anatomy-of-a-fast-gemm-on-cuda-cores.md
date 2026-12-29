@@ -15,7 +15,9 @@ description: GPUs are equipped with a tremendous amount of compute and a tiered 
 I am writing this post to make sure I have a fundamental understanding of how different optimization techniques squeeze every FLOP out of the CUDA cores on a T4 GPU. I have read some excellent blog posts on this topic, particularly:
 
 - Aleksa Gordić, [_Inside NVIDIA GPUs: Anatomy of high performance matmul kernels_](https://www.aleksagordic.com/blog/matmul)
-- Simon Boehm, [_How to Optimize a CUDA Matmul Kernel for cuBLAS-like Performance: a Worklog_](https://siboehm.com/articles/22/CUDA-MMM), whose writing style and way of explaining things have been a huge inspiration for this post
+- Simon Boehm, [_How to Optimize a CUDA Matmul Kernel for cuBLAS-like Performance: a Worklog_](https://siboehm.com/articles/22/CUDA-MMM) 
+
+whose writing style and way of explaining things have been a huge inspiration for this post.
 
 However, I could not find posts that carefully explain, with analysis, why certain parameters such as tile sizes are chosen for high-performance kernels. This post records my attempt to understand that, while building up each optimization technique and checking it against performance counters. I am new to this area, so if you find any mistakes, feel free to leave a comment below or email me at sathvikswaminathan@gmail.com.
 
