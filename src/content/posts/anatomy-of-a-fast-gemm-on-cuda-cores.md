@@ -19,7 +19,7 @@ I am writing this post to make sure I have a fundamental understanding of how di
 
 whose writing style and way of explaining things have been a huge inspiration for this post.
 
-However, I could not find posts that carefully explain, with analysis, why certain parameters such as tile sizes are chosen for high-performance kernels. This post records my attempt to understand that, while building up each optimization technique and checking it against performance counters. I am new to this area, so if you find any mistakes, feel free to leave a comment below or email me at sathvikswaminathan@gmail.com.
+However, I could not find posts that analytically justify the tile sizes chosen for high-performance kernels. This post records my attempt to understand that, while building up each optimization technique and checking it against performance counters. I am new to this area, so if you find any mistakes, feel free to leave a comment below or email me at sathvikswaminathan@gmail.com.
 
 The code for all the kernels is at [`cuda/kernels`](https://github.com/sathvikswaminathan/sathvikswaminathan.github.io/tree/main/cuda/kernels).
 
