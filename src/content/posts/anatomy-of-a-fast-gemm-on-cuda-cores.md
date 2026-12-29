@@ -1,9 +1,8 @@
 ---
 author: Sathvik Swaminathan
-pubDatetime: 2026-10-20T05:00:00Z
+pubDatetime: 2026-12-29T16:11:20Z
 title: Deriving a Fast GEMM on CUDA Cores
 featured: true
-draft: true
 tags:
   - gpu
   - performance
