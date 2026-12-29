@@ -8,6 +8,8 @@
 #   make list                build ./gemm and print the ladder
 #   make gemm.sass           disassemble the linked binary (all kernels)
 #   make kernels/02_regtile.sass     disassemble one kernel
+#   make kernels/02_regtile.lsass    disassemble one kernel, source lines
+#                                    interleaved (nvdisasm -g -gi)
 #   make ARCH=sm_90          target a different GPU (T4 is sm_75)
 #
 # Adding a kernel means dropping a file into kernels/. The wildcard below
@@ -74,8 +76,23 @@ naive.cubin: standalone/naive_inner_product.cu
 %.sass: %.cubin
 	cuobjdump -sass $< > $@
 
+# Line-correlated disassembly. cuobjdump -sass has no line-info option -- it
+# prints the instruction stream and nothing else, which is why every dump in
+# reports/ has zero `//## File` markers despite -lineinfo being in CFLAGS since
+# the first commit. nvdisasm reads the line table out of the same cubin:
+#   -g   annotate each instruction with the source line it came from
+#   -gi  add the inline stack, which is what names load_tile/store_tile/
+#        compute_tile after ptxas has inlined the lambdas away
+# Attribution after -O3 is approximate -- the scheduler moves instructions
+# across line boundaries -- but it is the difference between "somewhere in the
+# kernel" and "this construct".
+%.lsass: %.cubin
+	nvdisasm -g -gi $< > $@
+
+# Same, in control-flow-graph order: basic blocks delimited, so the main loop
+# body is the block that is the target of the backward branch.
 %.cfg.sass: %.cubin
-	nvdisasm -c $< > $@
+	nvdisasm -c -g -gi $< > $@
 
 list: gemm
 	./gemm list

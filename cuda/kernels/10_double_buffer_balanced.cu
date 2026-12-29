@@ -217,6 +217,6 @@ void launch(int M, int N, int K, const float* A, const float* B, float* C) {
 }  // namespace double_buffer_balanced
 
 // order, name, section, shape, align, launcher
-REGISTER_KERNEL(65, "double_buffer_balanced", "Double Buffering, balanced last wave",
+REGISTER_KERNEL(100, "double_buffer_balanced", "Double Buffering, balanced last wave",
                 "128x128x8 CTA, 2 SMEM buffers, 2 CTA/SM, split-K tail", 128,
                 double_buffer_balanced::launch);

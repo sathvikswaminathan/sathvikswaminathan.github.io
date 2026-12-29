@@ -150,6 +150,6 @@ void launch(int M, int N, int K, const float* A, const float* B, float* C) {
 }  // namespace double_buffer_ptr
 
 // order, name, section, shape, align, launcher
-REGISTER_KERNEL(64, "double_buffer_ptr", "Double Buffering, paired lanes, no index multiplies",
+REGISTER_KERNEL(90, "double_buffer_ptr", "Double Buffering, paired lanes, no index multiplies",
                 "128x128x8 CTA, 2 SMEM buffers, 2 CTA/SM, paired lanes, pointer bumps", 128,
                 double_buffer_ptr::launch<2>);

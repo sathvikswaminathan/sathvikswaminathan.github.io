@@ -80,6 +80,8 @@
 #     ./colab.sh ncu-raw KERNEL [SIZE] -- ncu args...   anything else
 #     ./colab.sh nsys [args...]           timeline + stats, no counters needed
 #     ./colab.sh sass [gemm|FILE]         SASS -> reports/
+#     ./colab.sh lsass KERNEL             SASS with source lines interleaved
+#                                         (nvdisasm -g -gi) -> reports/
 #     ./colab.sh dmon [SECONDS]           power / thermal throttling live
 #
 #   The ncu/ncu-all tables are not raw counter dumps. ncu_table.py adds two
@@ -378,16 +380,31 @@ PY
 
 # Push the whole source tree in one shot. `colab upload` is one file at a time,
 # and the build needs harness.cu, harness.cuh and every kernels/*.cu together.
+#
+# Extracting a tar only ever adds and overwrites, so a kernel deleted locally
+# stays on the runtime, keeps getting picked up by the Makefile's
+# `wildcard kernels/*.cu`, and keeps putting its REGISTER_KERNEL row in
+# `./gemm list` -- a ladder entry for a file that no longer exists in the
+# repo, which is both confusing and, in a bench table, wrong. So kernels/ is
+# mirrored rather than merged: any kernels/*.cu on the runtime that is not in
+# the tar is removed, along with its .o and its solo binary. Nothing else is
+# touched -- reports, profiles and the rest of $REMOTE_DIR are left alone.
 do_sync() {
   need_cli
-  local b64
+  local b64 names
+  # The kernel basenames this sync is pushing; anything else under kernels/ on
+  # the runtime is stale. Passed as a newline-separated list, not a glob, so
+  # the runtime does not have to re-derive it.
+  names="$(cd "$HERE" && ls kernels/*.cu 2>/dev/null | xargs -r -n1 basename)"
   b64="$(tar -czf - -C "$HERE" \
           --exclude='reports' --exclude='bin' --exclude='old' \
           --exclude='*.o' --exclude='*.cubin' \
-          --exclude='*.sass' --exclude='*.ncu-rep' --exclude='*.nsys-rep' \
+          --exclude='*.sass' --exclude='*.lsass' \
+          --exclude='*.ncu-rep' --exclude='*.nsys-rep' \
           harness.cu harness.cuh kernels standalone Makefile metrics.txt \
         | base64 -w0)"
-  sed "s|@@TAR@@|$b64|" <<PY | colab_exec -s "$SESSION" --timeout "$IDLE"
+  sed -e "s|@@TAR@@|$b64|" -e "s|@@KEEP@@|$(printf '%s' "$names" | base64 -w0)|" \
+    <<PY | colab_exec -s "$SESSION" --timeout "$IDLE"
 import base64, io, os, tarfile
 dst = "$REMOTE_DIR"
 os.makedirs(dst, exist_ok=True)
@@ -397,6 +414,31 @@ try:
 except TypeError:
     tf.extractall(dst)
 print("synced ->", dst)
+
+keep = set(base64.b64decode("@@KEEP@@").decode().split())
+kdir = os.path.join(dst, "kernels")
+pruned = 0
+for f in sorted(os.listdir(kdir)) if os.path.isdir(kdir) else []:
+    if not f.endswith(".cu") or f in keep:
+        continue
+    stem = f[:-3]
+    for p in (os.path.join(kdir, f), os.path.join(kdir, stem + ".o"),
+              os.path.join(dst, "bin", stem)):
+        if os.path.exists(p):
+            os.remove(p)
+            pruned += 1
+            print("  pruned (deleted locally) ->", os.path.relpath(p, dst))
+
+# Dropping the .o is not enough. It is already linked into ./gemm, and once it
+# is gone it is no longer a prerequisite either -- so make finds gemm newer
+# than everything left and reports "up to date" while the binary still carries
+# the removed kernel's REGISTER_KERNEL. The ladder would keep listing a kernel
+# whose source is gone from both ends. Drop the link target so make relinks.
+if pruned:
+    g = os.path.join(dst, "gemm")
+    if os.path.exists(g):
+        os.remove(g)
+        print("  pruned -> gemm (forcing a relink without it)")
 PY
 }
 
@@ -1186,6 +1228,22 @@ PY
               cp kernels/$target.sass ."
     fi
     fetch "$target.sass"
+    ;;
+
+  lsass)
+    # Line-correlated disassembly of ONE translation unit: the same SASS the
+    # `sass` command prints, with `//## File "...", line N` markers from the
+    # cubin's line table and the inline stack that names the lambdas. This is
+    # the input to "which source line emitted that IMAD".
+    #
+    # Per-kernel only. nvdisasm takes a cubin, and the linked ./gemm is a host
+    # executable with cubins embedded in it -- `make gemm.sass` works because
+    # cuobjdump knows how to dig them out, nvdisasm does not.
+    target="${2:?usage: ./colab.sh lsass KERNEL   (e.g. 08_double_buffer_pairs)}"
+    do_sync
+    remote "cd $REMOTE_DIR && make ARCH=$ARCH kernels/$target.lsass 2>&1 &&
+            cp kernels/$target.lsass ."
+    fetch "$target.lsass"
     ;;
 
   sh)    remote "${2:?usage: ./colab.sh sh 'command'}" ;;

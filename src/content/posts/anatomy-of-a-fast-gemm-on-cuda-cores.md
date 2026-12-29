@@ -1455,7 +1455,7 @@ The prologue fills buffer 0 with slice 0
   __syncthreads();
 ```
 
-The main loop then overlaps the global latency of the next slice with the compute of the current one:
+The main loop then overlaps the global latency of the next slice with the compute of the current one. `buf^ = 1` switches between both buffers every iteration to ensure `compute_tile` computes on the current tile.
 
 ```c
   int buf = 0;
@@ -1467,6 +1467,14 @@ The main loop then overlaps the global latency of the next slice with the comput
     buf ^= 1;
   }
   compute_tile(buf);              // last tile
+```
+
+```
+iteration 0: compute FROM buffer 0    store INTO buffer 1
+iteration 1: compute FROM buffer 1    store INTO buffer 0
+iteration 2: compute FROM buffer 0    store INTO buffer 1
+.
+.
 ```
 
 This kernel reports a throughput of 4.27 TFLOP/s, 96.17% of cuBLAS.
@@ -1504,6 +1512,8 @@ This kernel reports a throughput of 4.27 TFLOP/s, 96.17% of cuBLAS.
 | `smsp__warp_issue_stalled_math_pipe_throttle`                 | 27.47%            | 31.58%        |
 | `smsp__warp_issue_stalled_mio_throttle`                       | 7.05%             | 2.07%         |
 | `smsp__warp_issue_stalled_short_scoreboard`                   | 3.74%             | 0.34%         |
+launch__waves_per_multiprocessor		12.8	12.8
+
 
 The wavefronts per load is computed as `l1tex__data_pipe_lsu_wavefronts_mem_shared_op_ld.sum` (the wavefronts for shared loads) ÷ `smsp__inst_executed_op_shared_ld.sum` (the shared load instructions).
 
@@ -1511,8 +1521,10 @@ The wavefronts per load is computed as `l1tex__data_pipe_lsu_wavefronts_mem_shar
 
 - Our kernel also executes more instructions through the FMA pipe than cuBLAS. Since for given matrix dimensions the number of FMA instructions is more or less fixed, there are instructions other than FMAs being executed on the FMA pipe by our kernel.
 
-We will address both these observations in the next sections.
+> Note that `launch__waves_per_multiprocessor` is 12.8 across both kernels
 
+We will address these observations in the next sections.
+ 
 ### Revisitng Warp Tiling -- Pairs Layout
 
 The forum discussions exposed that when a warp issues a vectorized load to shared memory, data is shared only across groups of four threads within that warp. This means it is not sufficient to minimize the unique data a shared-memory load pulls across the 32 threads of a warp, which is what the earlier warp tiling section did; we also need to minimize it across groups of 4 contiguous threads (tid 0..3, tid 4..7, and so on). We can stick with warp tiling, since it minimizes the number of unique values required across the whole warp, but we now also need to make sure that groups of 4 contiguous lanes within the warp access the least unique data from `A` and `B`.
@@ -1589,3 +1601,113 @@ This kernel reports a throughput of 4.39 TFLOP/s.
 The pairs layout lowers the wavefronts per SMEM load to 2, matching cuBLAS, which in turn raises the issue slot efficiency to 96%.
 
 ### Eliminating additional FMA pipe instructions
+
+For C = A × B with M = N = K = 4096, the multiply-accumulates required are 4096³ = 68,719,476,736. Counted once per warp rather than once per thread — divided by 32 — that is **2147.5M warp-level FFMA instructions**, and the problem fixes that number. cuBLAS reports ~2148M. The pairs-layout kernel reports 2160.1M: 12.6M more than the arithmetic calls for.
+
+Those extra instructions are not FFMAs. They are integer multiplies computing addresses, and integer multiply runs on the *same* execution unit as floating-point multiply-add. Every one of them occupies a cycle an FFMA wanted. The SASS dump shows exactly three `IMAD`s in the main loop — one each in `load_tile`, `compute_tile` and `store_tile`, all of them address arithmetic.
+
+All three can go, and the fix is the same in each case: replace an *index* that has to be scaled at runtime with a *pointer* that is only ever advanced. An add runs on the integer ALU, which is separate hardware from the FFMA unit and mostly idle here.
+
+**`load_tile`: advance pointers instead of rebuilding addresses**
+
+The old version rebuilt both addresses from `k0` every iteration, and `&B[(k0 + b_row) * N + b_col]` multiplies by `N` — a runtime argument the compiler cannot turn into a shift. Consecutive iterations differ by a constant, so form each address once and only add afterwards:
+
+```c
+const float* pA = &A[a_row * K + a_col];  // each thread points to its corresponding entries in  
+const float* pB = &B[b_row * N + b_col];  // in the first BK slice of A and B in GMEM 
+const long long stepB = static_cast<long long>(BK) * N; 
+
+auto load_tile = [&](float4& a4, float4& b4) {
+  a4 = *reinterpret_cast<const float4*>(pA);
+  b4 = *reinterpret_cast<const float4*>(pB);
+  pA += BK;
+  pB += stepB;
+};
+```
+
+**The buffer flip: one byte offset instead of two scaled indices**
+
+`store_tile` and `compute_tile` work on alternating buffers every iteration. In the previous kernel that choice was carried by `buf`, a runtime index, so every shared-memory access had to scale it: `As[buf][k][m]` compiles to `base + buf × 4224 + …`. The `APAD` padding makes A's buffer 4224 bytes — 128 × 33, not a power of two — so that scaling cannot become a shift. It is a real `IMAD`, and it happens on both the read and the write side.
+
+Declaring the two tiles as one struct fixes it:
+
+```c
+struct alignas(16) Tile {
+  float A[BK][BM + APAD];  // transposed and padded: A[k][m]
+  float B[BK][BN];         // B[k][n]
+};
+```
+
+A and B now sit inside one object, so moving from buffer 0 to buffer 1 is the same byte distance for both of them — `sizeof(Tile)` — despite their different sizes. C++ guarantees it: struct fields are laid out contiguously in declaration order, and an array of structs is contiguous too. With separate `As[2]` and `Bs[2]` arrays there were two distances to track, 4224 and 4096; now there is one, and switching buffers is adding or subtracting a compile-time constant.
+
+```c
+__shared__ Tile tiles[2];
+float* const wrA = &tiles[0].A[a_col][a_row]; // write buffer for A for Prologue: tile 0 into buffer 0
+float* const wrB = &tiles[0].B[b_row][b_col]; // write buffer for B for Prologue: tile 0 into buffer 0
+float* const rdA = &tiles[0].A[0][m0];        // read buffer for compute_tile for load into a[TM]
+float* const rdB = &tiles[0].B[0][n0];        // read buffer for compute_tile for load into b[TN]
+constexpr int FLIP = sizeof(Tile);
+```
+
+Those four pointers are `const`, and that is the optimisation rather than documentation: every per-thread offset — `a_col`, `a_row`, `m0`, `n0` — is folded in once, before the loop, and nothing has to be maintained across the loop's back edge. The only mutable state left is `off`, an `int` that alternates between `0` and `FLIP`.
+
+Moving a pointer by a byte count needs one small helper, since adding to a `float*` advances by elements rather than bytes:
+
+```c
+// p moved by a byte offset. An add, where tiles[buf].A[k][m] needs a multiply.
+template <typename T>
+__device__ __forceinline__ T* at(T* p, int bytes) {
+  return reinterpret_cast<T*>(reinterpret_cast<char*>(p) + bytes);
+}
+```
+
+`store_tile` now takes `off` instead of `buf`, so selecting the buffer is an add rather than a scaled index, and the four row offsets are compile-time constants that land in the instruction's immediate field for free:
+
+```c
+  // Registers -> shared, A transposed on the way in. off is 0 or FLIP.
+  auto store_tile = [&](int off, float4 a4, float4 b4) {
+    float* const p = at(wrA, off);
+    p[0 * (BM + APAD)] = a4.x;
+    p[1 * (BM + APAD)] = a4.y;
+    p[2 * (BM + APAD)] = a4.z;
+    p[3 * (BM + APAD)] = a4.w;
+    *reinterpret_cast<float4*>(at(wrB, off)) = b4;
+  };
+```
+
+`compute_tile` does the same on the read side. Both bases are formed once at the top, so all 32 shared loads of the unrolled k-loop address off them with pure immediates:
+
+```c
+  auto compute_tile = [&](int off) {
+    const float* const pa = at(rdA, off);
+    const float* const pb = at(rdB, off);
+#pragma unroll
+    for (int k = 0; k < BK; k++) {
+      *reinterpret_cast<float4*>(&a[0]) =
+          *reinterpret_cast<const float4*>(&pa[k * (BM + APAD)]);
+      *reinterpret_cast<float4*>(&a[4]) =
+          *reinterpret_cast<const float4*>(&pa[k * (BM + APAD) + BM / 2]);
+      *reinterpret_cast<float4*>(&b[0]) =
+          *reinterpret_cast<const float4*>(&pb[k * BN]);
+      *reinterpret_cast<float4*>(&b[4]) =
+          *reinterpret_cast<const float4*>(&pb[k * BN + BN / 2]);
+```
+
+The main loop then flips the buffers by updating `off` alone — `FLIP - off` swings it between `0` and `sizeof(Tile)`, and the tile being written is always the one not being read:
+
+```c
+  int off = 0;
+  for (int k0 = BK; k0 < K; k0 += BK) {
+    load_tile(a4, b4);
+    compute_tile(off);
+    store_tile(FLIP - off, a4, b4);
+    __syncthreads();
+    off = FLIP - off;
+  }
+  compute_tile(off);  // last tile
+```
+
+This kernel reports a throughput of 4.43 TFLOP/sec, and `smsp__inst_executed_pipe_fma.sum` has dropped to 2147.5M warp instructions — matching the FFMA count the GEMM actually requires, with nothing left on the FMA pipe but the arithmetic itself.
+
+### Split-K
+
