@@ -1,12 +1,12 @@
 """bk-window.png
 
-The window for BK on each GPU.
+The window for BK on the T4.
 
 Top:    shared memory per CTA is 2 KB x BK with double buffering, against each
-        CTA's half of the SM's shared memory. The floor at BK = 8 comes from
-        sector efficiency on the A slice.
-Bottom: on the T4 the register file closes the window before shared memory
-        does, because every thread stages BK floats of the next slice.
+        CTA's half of the SM's 64 KB. The floor at BK = 8 comes from sector
+        efficiency on the A slice.
+Bottom: the register file closes the window before shared memory does, because
+        every thread stages BK floats of the next slice.
 """
 
 import sys
@@ -25,7 +25,6 @@ from _style import (
     GREEN_F,
     GREY,
     GREY_L,
-    H100_ACCENT,
     IDLE,
     INK,
     INK_SOFT,
@@ -43,15 +42,14 @@ use_style()
 OUT = Path(__file__).resolve().parents[2] / "src/content/posts/bk-window.png"
 ORANGE_D = "#9a5a12"
 
-FIG_W, FIG_H = 17.6, 10.0
+FIG_W, FIG_H = 15.0, 10.0
 fig = plt.figure(figsize=(FIG_W, FIG_H), dpi=150)
 
 fig.text(0.5, 1 - 0.42 / FIG_H, "How deep a slice can be",
          ha="center", va="center", fontsize=27, fontweight="bold")
 fig.text(
     0.5, 1 - 0.80 / FIG_H,
-    "Sector efficiency sets the floor at BK = 8. The ceiling is whichever budget runs out first — shared memory on the H100, "
-    "the register file on the T4.",
+    "Sector efficiency sets the floor at BK = 8. Shared memory would allow 16 — the register file does not.",
     ha="center", va="center", fontsize=14.5, color=GREY,
 )
 
@@ -66,34 +64,18 @@ PANELS = [
         smem_cap=16,
         hard_cap=8,
         chosen=8,
-        oob_xy=(37, 112),
-        pick_xy=(27, 82),
+        oob_xy=(21, 118),
+        pick_xy=(42, 26),
         reg_block=(8, 16),
         marks=[4, 8, 16, 32],
         note=("Shared memory alone would allow BK = 16: its two slices take exactly 32 KB,\n"
               "the CTA's entire share, with nothing left over. The register file closes the\n"
               "window first — see below."),
     ),
-    dict(
-        name="H100 SXM",
-        accent=H100_ACCENT,
-        budget=113,
-        budget_lab="≈ 113 KB per CTA   (226 KB per SM after Hopper's 1 KB reservation)",
-        smem_cap=56,
-        hard_cap=32,
-        chosen=32,
-        oob_xy=(20, 136),
-        pick_xy=(47, 32),
-        reg_block=None,
-        marks=[8, 16, 32, 64],
-        note=("A cp.async kernel stages its slices without touching registers, so shared\n"
-              "memory is the only limit. BK ≤ 56 fits; the largest power of two is 32, which\n"
-              "cuts the k tiles from 512 to 128 and pays for its barriers a quarter as often."),
-    ),
 ]
 
 for i, p in enumerate(PANELS):
-    ax = fig.add_axes([0.055 + i * 0.490, 0.455, 0.405, 0.345])
+    ax = fig.add_axes([0.215, 0.455, 0.520, 0.345])
     despine(ax)
 
     # out-of-bounds shading
@@ -146,8 +128,9 @@ for i, p in enumerate(PANELS):
         f"BK = {p['chosen']}\n{2 * p['chosen']} KB per CTA\n{4096 // p['chosen']} k tiles",
         xy=(p["chosen"] + 0.8, 2 * p["chosen"] + 1.5),
         xytext=p["pick_xy"],
-        fontsize=12, fontweight="bold", color=TEAL_D, ha="center", linespacing=1.4,
-        arrowprops=dict(arrowstyle="->", color=TEAL_D, lw=1.6),
+        fontsize=12, fontweight="bold", color=TEAL_D, ha="center", va="top", linespacing=1.4,
+        arrowprops=dict(arrowstyle="->", color=TEAL_D, lw=1.6,
+                        connectionstyle="arc3,rad=0.18"),
     )
 
     ax.set_xlim(0, BK_MAX)
@@ -163,7 +146,7 @@ for i, p in enumerate(PANELS):
             ha="left", va="bottom", linespacing=1.45)
 
 # ================================================= the T4 register ledger
-axR = fig.add_axes([0.055, 0.075, 0.895, 0.250])
+axR = fig.add_axes([0.055, 0.075, 0.900, 0.250])
 axR.axis("off")
 axR.set_xlim(-46, 185)
 axR.set_ylim(-1.5, 3.3)
@@ -175,7 +158,7 @@ SEGS = [
     ("≈ 24 for addresses, counters, indices", 24, IDLE, GREY),
 ]
 
-axR.text(-46, 3.1, "why the T4 cannot go deeper:  the register ledger of one thread",
+axR.text(-46, 3.1, "why we cannot go deeper:  the register ledger of one thread",
          fontsize=18, fontweight="bold", color=INK, ha="left", va="top")
 axR.text(-46, 2.42,
          "Turing has no cp.async, so every thread holds its share of the next slice — BK floats — in registers for the whole k tile.",

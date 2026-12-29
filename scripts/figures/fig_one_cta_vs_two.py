@@ -1,9 +1,8 @@
 """one-cta-vs-two.png
 
-The schematic itself is the same on both GPUs — 128×128 and 256×128 both put 16
-warps on an SM, the difference is whether they share a barrier. What differs
-between the T4 and the H100 is how much slack the DRAM has, which is the only
-reason to give up the second CTA. That comparison is the bottom panel.
+128×128 and 256×128 both put 16 warps on an SM; the difference is whether they
+share a barrier. The only reason to give up the second CTA is DRAM pressure,
+and at 0.90 GHz there is not much of it. That is the bottom panel.
 """
 
 import sys
@@ -18,7 +17,6 @@ from _style import (
     BG,
     GREY,
     GREY_L,
-    H100_ACCENT,
     IDLE,
     IDLE_E,
     INK,
@@ -245,42 +243,31 @@ ax = fig.add_axes([0.055, 0.075, 0.36, 0.165])
 despine(ax)
 
 CONFIGS = ["128 × 128\n4.29 GB of DRAM traffic", "256 × 128\n3.22 GB of DRAM traffic"]
-T4_PCT = [253 / 320 * 100, 190 / 320 * 100]
-H100_PCT = [2.09 / 3.35 * 100, 1.57 / 3.35 * 100]
-T4_LAB = ["254 GB/s", "191 GB/s"]
-H100_LAB = ["2.1 TB/s", "1.6 TB/s"]
+NEED = [143, 107]                       # GB/s, at 0.90 GHz over a ~30 ms GEMM
+PCT = [n / 220 * 100 for n in NEED]     # against the 220 GB/s the card sustains
+LAB = ["143 GB/s", "107 GB/s"]
 
 for i in range(2):
-    ax.bar(i - 0.19, T4_PCT[i], width=0.34, color=ORANGE, zorder=2)
-    ax.bar(i + 0.19, H100_PCT[i], width=0.34, color=H100_ACCENT, zorder=2)
-    ax.text(i - 0.19, T4_PCT[i] + 2.5, T4_LAB[i], ha="center", va="bottom", fontsize=12, color=ORANGE, fontweight="bold")
-    ax.text(i + 0.19, H100_PCT[i] + 2.5, H100_LAB[i], ha="center", va="bottom", fontsize=12, color=H100_ACCENT, fontweight="bold")
+    ax.bar(i, PCT[i], width=0.40, color=ORANGE, zorder=2)
+    ax.text(i, PCT[i] + 2.5, LAB[i], ha="center", va="bottom", fontsize=13, color=ORANGE, fontweight="bold")
+    ax.text(i, PCT[i] / 2, f"{PCT[i]:.0f}%", ha="center", va="center", fontsize=13,
+            color="#ffffff", fontweight="bold", zorder=3)
 
 ax.set_xticks([0, 1])
 ax.set_xticklabels(CONFIGS, fontsize=12)
+ax.set_xlim(-0.65, 1.65)
 ax.set_ylim(0, 132)
 ax.set_yticks([0, 25, 50, 75, 100])
 ax.set_yticklabels(["0", "25", "50", "75", "100%"], fontsize=11.5)
-ax.set_ylabel("DRAM bandwidth needed\n(% of the documented peak)", fontsize=12, linespacing=1.4)
+ax.set_ylabel("DRAM bandwidth needed\n(% of the 220 GB/s sustained)", fontsize=12, linespacing=1.4)
 ax.axhline(100, color=GREY_L, lw=1.4, ls=(0, (5, 4)))
 ax.spines["left"].set_bounds(0, 100)
-ax.legend(
-    [Rectangle((0, 0), 1, 1, facecolor=ORANGE), Rectangle((0, 0), 1, 1, facecolor=H100_ACCENT)],
-    ["T4  (320 GB/s GDDR6)", "H100  (3.35 TB/s HBM3)"],
-    loc="upper right",
-    fontsize=11.5,
-    handlelength=1.3,
-    handleheight=1.0,
-    labelcolor=INK_SOFT,
-    frameon=True,
-    facecolor=BG,
-    edgecolor="none",
-)
+ax.text(1.62, 101.5, "220 GB/s sustained", fontsize=11.5, color=GREY, ha="right", va="bottom")
 
 fig.text(
     0.455,
-    0.195,
-    "At peak compute the 4096³ GEMM takes about 17 ms on the T4 and about 2 ms on the H100.",
+    0.205,
+    "At peak compute and 0.90 GHz the 4096³ GEMM takes about 30 ms.",
     fontsize=13.5,
     color=INK,
     ha="left",
@@ -288,9 +275,10 @@ fig.text(
 )
 fig.text(
     0.455,
-    0.163,
-    "On the H100 there is plenty of margin at 128 × 128 unless other kernels are eating into\n"
-    "its share of HBM, so the second CTA is the better deal and the bigger tile buys nothing.",
+    0.168,
+    "Moving 4.29 GB in that time, 128 × 128 asks for 143 GB/s — about 65% of what the card\n"
+    "sustains. There is real margin, so the second CTA is the better deal and the bigger tile\n"
+    "buys nothing we need.",
     fontsize=13,
     color=GREY,
     ha="left",
@@ -299,10 +287,10 @@ fig.text(
 )
 fig.text(
     0.455,
-    0.100,
-    "On the T4, 128 × 128 asks for about 80% of the documented GDDR6 peak, which is close to\n"
-    "what the memory actually sustains. That is the one case where 256 × 128 starts to pay —\n"
-    "though clock throttling lowers the compute rate, and therefore the bandwidth needed, with it.",
+    0.092,
+    "That margin is bought by the locked clock. At the full 1.59 GHz boost the same tile would\n"
+    "be asking for 253 GB/s, more than the 220 GB/s the memory delivers — and 256 × 128\n"
+    "would start to look necessary.",
     fontsize=13,
     color=ORANGE,
     ha="left",

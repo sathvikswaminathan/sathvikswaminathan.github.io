@@ -1,12 +1,12 @@
 """tile-size-tradeoff.png
 
-Three panels: the register cost (identical on both GPUs, 65,536 regs/SM and a
-255-reg/thread limit), then what that cost buys on the T4 and on the H100.
+Two panels for the T4: the register cost of a bigger thread tile (65,536
+regs/SM and a 255-reg/thread limit), and what that cost buys.
 
-On the T4 the issue-slot ceiling is 100% for every tile here — the LDS
-instructions fit in the free slots between FFMAs — so the binding constraint is
-shared-memory bandwidth (4 FMAs per load). On the H100 every LDS costs an FFMA
-issue slot, so the ceiling climbs with the tile, but it flattens out.
+The issue-slot ceiling is 100% for every tile here — with vectorized loads
+a k step costs only m/4 + n/4 LDS.128, which fit in the free slots between
+the FFMAs — so the binding constraint is shared-memory bandwidth, at 4 FMAs
+per loaded float.
 """
 
 import sys
@@ -44,19 +44,18 @@ OPS = [16, 32, 48, 64]
 TOTAL = [a + o for a, o in zip(ACC, OPS)]
 
 FFMA = [16, 64, 128, 256]
-LDS = [8, 16, 24, 32]
+LDS = [2, 4, 6, 8]  # LDS.128 per k step: m/4 + n/4
 FMAS_PER_LOAD = [2.0, 4.0, 5.33, 8.0]
 ETA_T4 = [100, 100, 100, 100]
-ETA_H100 = [67, 80, 84, 89]
 
 x = list(range(4))
 
-fig = plt.figure(figsize=(19.8, 7.9), dpi=150)
+fig = plt.figure(figsize=(14.2, 7.9), dpi=150)
 
 fig.text(
     0.5,
     0.965,
-    "The register cost of a bigger thread tile is the same on both GPUs — what it buys is not",
+    "On the T4 a bigger thread tile buys shared-memory headroom, not issue slots",
     ha="center",
     va="center",
     fontsize=24,
@@ -64,7 +63,7 @@ fig.text(
 )
 
 # ----------------------------------------------------------------- panel 1
-ax = fig.add_axes([0.045, 0.125, 0.265, 0.74])
+ax = fig.add_axes([0.065, 0.135, 0.375, 0.725])
 despine(ax)
 ax.set_title("The register cost grows with the tile area", fontsize=17, fontweight="bold", pad=16)
 
@@ -90,7 +89,7 @@ ax.axhline(255, color=RED, ls=(0, (6, 4)), lw=2.2, zorder=3)
 ax.text(
     -0.42,
     263,
-    "255 registers / thread  —  hardware limit  (T4 and H100)",
+    "255 registers / thread  —  hardware limit",
     fontsize=12.5,
     fontweight="bold",
     color=RED,
@@ -99,7 +98,7 @@ ax.text(
 ax.annotate(
     "spills to local\nmemory  —  extra\nSTL / LDL slots",
     xy=(3.0, 248),
-    xytext=(2.03, 150),
+    xytext=(1.42, 212),
     fontsize=12,
     color=RED,
     linespacing=1.45,
@@ -112,7 +111,7 @@ handles = [
 ]
 ax.legend(
     handles,
-    ["accumulators  (m·n)", "2 operand sets  (2(m+n), prefetch)"],
+    ["accumulators  (m·n)", "2 operand sets  (2(m+n), hoisted)"],
     loc="upper left",
     fontsize=12,
     handlelength=1.4,
@@ -128,9 +127,9 @@ ax.set_ylabel("registers per thread", fontsize=13)
 ax.set_xlabel("thread tile size", fontsize=13, labelpad=10)
 
 # ----------------------------------------------------------------- panel 2
-ax = fig.add_axes([0.385, 0.125, 0.265, 0.74])
+ax = fig.add_axes([0.575, 0.135, 0.375, 0.725])
 despine(ax)
-ax.set_title("Tesla T4  —  issue slots are never the problem", fontsize=17, fontweight="bold", pad=16)
+ax.set_title("Issue slots are never the problem — shared memory is", fontsize=17, fontweight="bold", pad=16)
 
 ax.plot(x, ETA_T4, color=TEAL_D, lw=2.6, marker="o", ms=11, mfc=BG, mew=2.4, zorder=4)
 ax.text(
@@ -156,8 +155,9 @@ ax.text(
 )
 ax.text(
     1.5,
-    115.5,
-    "the LDS for step k+1 slip into the free slots between the FFMAs,\nso the issue-slot ceiling does not depend on the tile size",
+    116.5,
+    "a k step costs only m/4 + n/4 vector loads (2, 4, 6, 8 above),\n"
+    "and those slip into the free slots between the FFMAs",
     fontsize=11.5,
     color=GREY,
     ha="center",
@@ -166,7 +166,7 @@ ax.text(
     style="italic",
 )
 
-ax.set_ylim(58, 118)
+ax.set_ylim(58, 119)
 ax.set_xlim(-0.6, 3.6)
 ax.set_xticks(x)
 ax.set_xticklabels(TILES, fontsize=14)
@@ -179,7 +179,7 @@ despine(ax2, keep=("right", "bottom"))
 ax2.plot(x, FMAS_PER_LOAD, color=ORANGE, lw=2.2, marker="s", ms=8, ls=(0, (5, 2.5)), zorder=4)
 ax2.axhline(4, color=ORANGE, ls=(0, (3, 3)), lw=1.6, alpha=0.55)
 ax2.set_ylim(0, 16)
-ax2.set_ylabel("FMAs per shared-memory load", fontsize=13, color=ORANGE, rotation=270, labelpad=22)
+ax2.set_ylabel("FMAs per loaded float", fontsize=13, color=ORANGE, rotation=270, labelpad=22)
 ax2.tick_params(axis="y", colors=ORANGE)
 ax2.spines["right"].set_color(GREY_L)
 
@@ -202,68 +202,12 @@ ax2.annotate(
     arrowprops=dict(arrowstyle="->", color=RED, lw=1.3, connectionstyle="arc3,rad=0.25"),
 )
 
-# ----------------------------------------------------------------- panel 3
-ax = fig.add_axes([0.725, 0.125, 0.265, 0.74])
-despine(ax)
-ax.set_title("H100 SXM  —  …but the efficiency it buys flattens out", fontsize=17, fontweight="bold", pad=16)
-
-ax.plot(x, ETA_H100, color=ORANGE, lw=2.6, marker="o", ms=11, mfc=BG, mew=2.4, zorder=4)
-for i, v in enumerate(ETA_H100):
-    ax.text(
-        i - (0.14 if i == 0 else 0),
-        v + (0 if i == 0 else 2.6),
-        f"{v}%",
-        ha="right" if i == 0 else "center",
-        va="center" if i == 0 else "bottom",
-        fontsize=15,
-        fontweight="bold",
-        color=RED if TOTAL[i] > 255 else INK,
-    )
-
-deltas = [
-    (0.62, 71.5, "+13 pts\nfor +64 regs", GREY),
-    (1.52, 78.0, "+4 pts\nfor +80 regs", TEAL_D),
-    (2.52, 82.5, "+5 pts\nfor +144 regs", RED),
-]
-for xx, yy, txt, col in deltas:
-    ax.text(xx, yy, txt, ha="center", va="top", fontsize=11.5, color=col, style="italic", linespacing=1.4)
-
-ax.plot([3], [89], marker="X", ms=17, color=RED, zorder=5)
-ax.text(
-    2.9,
-    93.5,
-    "never reached —\nthe tile does not fit",
-    ha="right",
-    va="bottom",
-    fontsize=11.5,
-    color=RED,
-    linespacing=1.4,
-)
-ax.text(
-    1.5,
-    115.5,
-    "every LDS takes an issue slot that an FFMA could have used,\nso a bigger tile does raise the ceiling — with diminishing returns",
-    fontsize=11.5,
-    color=GREY,
-    ha="center",
-    va="top",
-    linespacing=1.45,
-    style="italic",
-)
-
-ax.set_ylim(58, 118)
-ax.set_xlim(-0.6, 3.6)
-ax.set_xticks(x)
-ax.set_xticklabels(TILES, fontsize=14)
-ax.set_ylabel("issue-slot efficiency ceiling  η  (%)", fontsize=13)
-ax.set_xlabel("thread tile size", fontsize=13, labelpad=10)
-
 fig.text(
     0.5,
-    0.028,
-    "Both GPUs rule out 16×16 for the same reason — 320 registers overshoots the 255-per-thread limit. "
-    "Between 8×8 and 8×16 the T4 gains shared-memory headroom but no issue slots, the H100 gains 4 points of η; "
-    "either way the bill is 80 more registers per thread.",
+    0.030,
+    "16×16 is ruled out by the register file — 320 registers overshoots the 255-per-thread limit. "
+    "4×4 is ruled out by shared memory, at 2 FMAs per loaded float against the 4 required. "
+    "8×16 clears both but costs 80 more registers per thread than 8×8, and buys no issue slots.",
     ha="center",
     va="center",
     fontsize=12.5,
