@@ -21,6 +21,14 @@
   [role="button"]:not(:disabled) {
     cursor: pointer;
   }
+
+  /* The palette is monochrome, so `hover:text-accent` (used across the nav,
+     cards and tags) resolves to the text colour and signals nothing. Carry
+     hover on the underline instead. Links that opt out keep `no-underline`,
+     which sits in the utilities layer and still wins. */
+  a:hover {
+    text-decoration-line: underline;
+  }
 }
 
 @utility max-w-app {

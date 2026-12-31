@@ -5,6 +5,28 @@
   .app-prose {
     @apply prose;
 
+    /* Bind Tailwind Typography's palette to the theme tokens. Without this the
+       plugin's light-mode defaults (gray-700 body, gray-900 headings, ...) stay
+       active in dark mode, so anything not explicitly overridden below — most
+       visibly KaTeX display math — renders dark-on-dark. */
+    --tw-prose-body: var(--foreground);
+    --tw-prose-headings: var(--foreground);
+    --tw-prose-lead: var(--foreground);
+    --tw-prose-links: var(--foreground);
+    --tw-prose-bold: var(--foreground);
+    --tw-prose-counters: var(--accent);
+    --tw-prose-bullets: var(--accent);
+    --tw-prose-hr: var(--border);
+    --tw-prose-quotes: var(--foreground);
+    --tw-prose-quote-borders: var(--accent);
+    --tw-prose-captions: var(--muted-foreground);
+    --tw-prose-kbd: var(--foreground);
+    --tw-prose-code: var(--foreground);
+    --tw-prose-pre-code: var(--foreground);
+    --tw-prose-pre-bg: var(--muted);
+    --tw-prose-th-borders: var(--border);
+    --tw-prose-td-borders: var(--border);
+
     h1,
     h2,
     h3,
@@ -28,7 +50,7 @@
     }
 
     a {
-      @apply text-foreground hover:text-accent wrap-break-word decoration-dashed underline-offset-4 focus-visible:no-underline;
+      @apply text-foreground wrap-break-word decoration-dashed underline-offset-4 hover:decoration-solid focus-visible:no-underline;
     }
 
     ul {
@@ -86,7 +108,7 @@
     }
 
     code {
-      @apply bg-muted/75 text-foreground rounded p-1 wrap-break-word before:content-none after:content-none;
+      @apply bg-muted text-foreground rounded p-1 wrap-break-word before:content-none after:content-none;
     }
 
     .astro-code code {
@@ -110,13 +132,40 @@
     }
   }
 
+  /* ===== Math (KaTeX) ===== */
+  .katex {
+    color: var(--foreground);
+  }
+
+  /* Wide display equations scroll instead of being clipped by the container. */
+  .katex-display {
+    @apply py-1;
+    overflow-x: auto;
+    overflow-y: hidden;
+  }
+
   /* ===== Code Blocks & Syntax Highlighting ===== */
+  /*
+   * Code blocks sit on the theme's grey instead of the Shiki theme's own
+   * background, so they belong to the monochrome page rather than importing a
+   * second colour scheme.
+   *
+   * Highlighting is kept but desaturated: the filter maps each token colour to
+   * its luminance, so keywords, strings and comments still separate by shade
+   * without reintroducing hue. It goes on `code` rather than on `.astro-code`
+   * so it can't become the containing block for the copy button, which is
+   * appended as a sibling of `code` inside the `pre`.
+   */
   .astro-code {
-    @apply outline-border flex border bg-(--shiki-light-bg) text-(--shiki-light) [&_span]:text-(--shiki-light);
+    @apply outline-border bg-muted text-foreground flex border [&_span]:text-(--shiki-light);
+  }
+
+  .astro-code > code {
+    filter: grayscale(1);
   }
 
   html[data-theme="dark"] .astro-code {
-    @apply bg-(--shiki-dark-bg) text-(--shiki-dark) [&_span]:text-(--shiki-dark);
+    @apply [&_span]:text-(--shiki-dark);
   }
 
   /* Styles for Shiki transformers */

@@ -78,7 +78,9 @@
         : "-top-3";
 
       const copyButton = document.createElement("button");
-      copyButton.className = `copy-code absolute end-3 ${topClass} rounded bg-muted border border-muted px-2 py-1 text-xs leading-4 text-foreground font-medium`;
+      // bg-background, not bg-muted: the code block itself is bg-muted now, so
+      // a muted button on a muted block would have no edge to read against.
+      copyButton.className = `copy-code absolute end-3 ${topClass} rounded bg-background border border-border px-2 py-1 text-xs leading-4 text-foreground font-medium`;
       copyButton.innerHTML = copyButtonLabel;
       codeBlock.setAttribute("tabindex", "0");
       codeBlock.appendChild(copyButton);

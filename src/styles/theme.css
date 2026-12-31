@@ -10,25 +10,36 @@
   --font-app: var(--font-google-sans-code);
 }
 
+/*
+ * Monochrome palette: black on white, exactly inverted for dark mode.
+ *
+ * `--accent` is deliberately the same ink as `--foreground` — there is no hue
+ * to accent with. Anything that previously signalled interaction by changing
+ * colour now signals it with the underline instead (see global.css), and
+ * `--muted` / `--border` carry the greys that structure needs.
+ */
+
 /* Light theme values */
 :root,
 [data-theme="light"] {
-  --background: #fdfdfd;
-  --foreground: #282728;
-  --accent: #006cac;
+  --background: #ffffff;
+  --foreground: #000000;
+  --accent: #000000;
   --accent-foreground: #ffffff;
-  --muted: #e6e6e6;
-  --muted-foreground: #6b7280;
-  --border: #ece9e9;
+  --muted: #f0f0f0;
+  --muted-foreground: #595959; /* 7.0:1 on white */
+  --border: #d4d4d4;
+  color-scheme: light;
 }
 
 /* Dark theme values */
 [data-theme="dark"] {
-  --background: #212737;
-  --foreground: #eaedf3;
-  --accent: #ff6b01;
-  --accent-foreground: #ffffff;
-  --muted: #343f60;
-  --muted-foreground: #afb9ca;
-  --border: #ab4b08;
+  --background: #000000;
+  --foreground: #ffffff;
+  --accent: #ffffff;
+  --accent-foreground: #000000;
+  --muted: #1a1a1a;
+  --muted-foreground: #a6a6a6; /* 8.3:1 on black */
+  --border: #333333;
+  color-scheme: dark;
 }

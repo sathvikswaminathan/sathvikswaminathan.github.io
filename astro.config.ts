@@ -51,7 +51,11 @@ export default defineConfig({
       rehypePlugins: [rehypeCallouts, rehypeKatex],
     }),
     shikiConfig: {
-      themes: { light: "min-light", dark: "night-owl" },
+      // Rendered desaturated (see typography.css), so what matters is the
+      // spread of token *luminance*, not hue. min-light's comments (#C2C3C5)
+      // collapse to near-invisible grey; the GitHub pair keeps every token
+      // readable once the colour is stripped.
+      themes: { light: "github-light", dark: "github-dark-default" },
       defaultColor: false,
       wrap: false,
       transformers: [

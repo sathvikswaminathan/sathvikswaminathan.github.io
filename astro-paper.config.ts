@@ -40,9 +40,9 @@ export default defineAstroPaperConfig({
       category: "Announcements",
       categoryId: "DIC_kwDOVQcIQ84DJVE6",
       // Chosen to match src/styles/theme.css. Light mode drops giscus's outer
-      // border to sit flush on --background #fdfdfd; dark mode goes transparent
-      // so it inherits --background #212737 exactly (giscus's own "dark" is
-      // #0d1117, far darker than this site's navy-slate).
+      // border to sit flush on --background #ffffff; dark mode goes transparent
+      // so it inherits --background #000000 exactly (giscus's own "dark" is
+      // #0d1117, a washed navy next to this site's true black).
       lightTheme: "noborder_light",
       darkTheme: "transparent_dark",
     },

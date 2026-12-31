@@ -52,7 +52,9 @@ export const transformerFileName = ({
           "absolute py-1 text-foreground text-xs font-medium leading-4",
           hideDot
             ? "px-2"
-            : "pl-4 pr-2 before:inline-block before:size-1 before:bg-green-500 before:rounded-full before:absolute before:top-[45%] before:left-2",
+            : // Ink rather than green: this span is a sibling of `code`, so the
+              // desaturating filter in typography.css doesn't reach it.
+              "pl-4 pr-2 before:inline-block before:size-1 before:bg-foreground before:rounded-full before:absolute before:top-[45%] before:left-2",
           style === "v1"
             ? "left-0 -top-6 rounded-t-md border border-b-0 bg-muted/50"
             : "left-2 top-(--file-name-offset) border rounded-md bg-background",

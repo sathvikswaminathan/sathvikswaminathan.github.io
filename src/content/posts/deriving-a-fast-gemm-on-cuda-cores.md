@@ -771,27 +771,17 @@ Since `512` does not divide by `5`, the pieces are not all the same length: thre
 
 ![Two SM-slot timelines. As launched, 1,024 CTAs over 80 slots run as 12 full rounds of 80 plus a thirteenth round of 64, which still takes a full T while 16 of the 80 slots sit idle: 13.0 T elapsed for 12.8 T of work, 1.54% wasted. With split-K the 960 whole tiles are untouched and the 64 leftovers are each cut 5 ways along K, giving 4 full rounds of 80 CTAs that each run a fifth as long, with an atomicAdd epilogue instead of a vector store: 12.8 T elapsed for 12.8 T of work. Below, the arithmetic that forces the split factor: 64 times 2, 3 and 4 give 1.6, 2.4 and 3.2 waves, while 64 times 5 gives exactly 4](./split-k-waves.png)
 
-> Wave quantization is the only loss in this post that has nothing to do with the memory hierarchy. Every byte is in the right tier and every issue slot is full; the machine is simply asked for `12.8` waves and can only run `13`. Split-K recovers it by making the leftover CTAs shorter rather than fewer, and pays for it in atomics. CUTLASS generalizes this into stream-K, which hands every CTA an equal share of the total `k` work instead of splitting only the tail.
-
 ## Kernel Evaluation
 
 We evaluate each kernel by adding the optimizations described above one at a time and measuring how much each one improves throughput. All of them were run on the free-tier Google Colab T4.
 
 ### Benchmarking Methodology
 
-- The T4 is a passively cooled 70 W card, and GPU Boost adjusts the SM clock to stay within its power and thermal limits. Dense kernels like cuBLAS settle at ~930 MHz, while lighter ones boost higher. To keep the comparison (`TFLOP/s`) fair, we lock all kernels at 900 MHz.
+- To keep the comparison (`TFLOP/s`) fair, we lock all kernels at 900 MHz.
 
 - Each kernel gets 3 warm-up launches before timing, so we measure it in steady state. The score is averaged across 20 iterations. Profiled runs with NCU launch 3 warm-up runs, and the Nsight metrics for the next run are reported.
 
 - Kernels are compiled with `nvcc -O3`.
-
-- The T4's theoretical FP32 peak at 900 MHz is 4.608 TFLOP/s:
-
-  ```text
-  40 SMs × 64 FP32 lanes per SM × 2 FLOPs per FMA × 0.9 GHz
-  = 2,560 lanes × 2 × 0.9 × 10⁹
-  = 4.608 × 10¹² FLOPs/sec
-  ```
 
 ### cuBLAS -- The Baseline
 
